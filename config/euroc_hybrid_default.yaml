@@ -1,0 +1,99 @@
+# Frozen Candidate Default Config for EuRoC Final Acceptance (V2_03 / MH_05 & regression suite)
+# Profile: hybrid_N5 + KLT-aligned async HF-Net + 2 ORT intra-op threads + calibrated F8 + estimate_td OFF
+rig:
+  cam_imu_time_offset_s: 0.0
+  left:
+    model: pinhole_radtan
+    width: 752
+    height: 480
+    fx: 458.654
+    fy: 457.296
+    cx: 367.215
+    cy: 248.375
+    distortion: [-0.28340811, 0.07395907, 0.00019359, 1.76187114e-05]
+  right:
+    model: pinhole_radtan
+    width: 752
+    height: 480
+    fx: 457.587
+    fy: 456.134
+    cx: 379.999
+    cy: 255.238
+    distortion: [-0.28368365, 0.07451284, -0.00010473, -3.55590700e-05]
+  t_b_c0: [0.0148655429818, -0.999880929698, 0.00414029679422, -0.0216401454975,
+           0.999557249008, 0.0149672133247, 0.025715529948, -0.064676986768,
+           -0.0257744366974, 0.00375618835797, 0.999660727178, 0.00981073058949,
+           0.0, 0.0, 0.0, 1.0]
+  t_b_c1: [0.0125552670891, -0.999755099723, 0.0182237714554, -0.0198435579556,
+           0.999598781151, 0.0130119051815, 0.0251588363115, 0.0453689425024,
+           -0.0253898008918, 0.0179005838253, 0.999517347078, 0.00786212447038,
+           0.0, 0.0, 0.0, 1.0]
+
+imu:
+  gyro_noise_density: 1.7e-4
+  accel_noise_density: 2.0e-3
+  gyro_random_walk: 2.0e-5
+  accel_random_walk: 3.0e-3
+  nominal_rate_hz: 200.0
+
+frontend:
+  mode: hybrid
+  enable_hybrid_frontend: true
+  hybrid_async_inference: true
+  hybrid_redetect_interval: 5
+  hfnet_intra_threads: 2
+  hybrid_low_track_threshold: 35
+  hybrid_min_avg_track_len: 8.0
+  hybrid_min_survival_rate: 0.55
+  hybrid_max_photo_residual: 0.35
+  hybrid_max_gyro_radps: 2.0
+  hfnet_refine_outlier_px: 4.5
+  hfnet_unrefined_sigma_scale: 2.0
+  pyramid_levels: 3
+  patch_half_size: 2
+  max_iterations: 10
+  fb_threshold_px: 0.5
+  stereo_epipolar_px: 2.5
+  stereo_cycle_max_px: 1.0
+  enable_exposure_comp_klt: true
+  enable_host_anchored_klt: true
+  grid_cols: 12
+  grid_rows: 8
+  max_features: 150
+  fast_threshold: 20
+  min_feature_dist_px: 24
+
+edge_aligner:
+  mode: adaptive
+  pyramid_levels: 3
+  adaptive_edge_threshold: true
+  max_dt_px: 20.0
+  cauchy_scale_px: 2.0
+  max_stereo_edge_points: 320
+  illum_jump_ratio: 0.18
+  covariance_scale: 1.5
+  point_exclude_radius_px: 2
+  min_point_info_eig: 50.0
+  chi2_gate: 25.0
+
+backend:
+  use_imu: true
+  enable_lm: true
+  inverse_depth: true
+  fej: true
+  enable_local_map_reproj: true
+  estimate_td: false
+  enable_zupt: true
+  enable_wheel_prior: false
+  window_size: 7
+  max_gn_iterations: 5
+  huber_delta_px: 2.0
+  pixel_noise_sigma: 1.0
+  min_parallax_px: 12.0
+
+guard:
+  max_gyro_bias_radps: 0.30
+  max_accel_bias_mps2: 3.0
+  max_step_translation_m: 1.5
+  max_step_rotation_rad: 1.2
+  min_visual_features: 12

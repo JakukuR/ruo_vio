@@ -1,0 +1,15 @@
+build/
+build-*/
+datasets/
+compile_commands.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+*.bin
+*.onnx
+*.db
+*.packets
+*.log
+*.swp
+*~

@@ -1,0 +1,67 @@
+# Dual OV9281 Global Shutter Monochrome Fisheye (640x400 binning) + Hard-Sync IMU (RDK-X5)
+rig:
+  cam_imu_time_offset_s: 0.0
+  left:
+    model: double_sphere
+    width: 640
+    height: 400
+    fx: 280.0
+    fy: 280.0
+    cx: 320.0
+    cy: 200.0
+    # [xi, alpha] (replace with Basalt/Kalibr calibration)
+    distortion: [-0.18, 0.58]
+  right:
+    model: double_sphere
+    width: 640
+    height: 400
+    fx: 280.0
+    fy: 280.0
+    cx: 320.0
+    cy: 200.0
+    distortion: [-0.18, 0.58]
+  # 80 mm baseline stereo rig rigidly coupled to IMU
+  t_b_c0: [0, 0, 1, 0.0,
+           -1, 0, 0, 0.04,
+           0, -1, 0, 0.0,
+           0, 0, 0, 1]
+  t_b_c1: [0, 0, 1, 0.0,
+           -1, 0, 0, -0.04,
+           0, -1, 0, 0.0,
+           0, 0, 0, 1]
+
+imu:
+  gyro_noise_density: 1.2e-4
+  accel_noise_density: 1.5e-3
+  gyro_random_walk: 1.5e-5
+  accel_random_walk: 2.0e-3
+  nominal_rate_hz: 200.0
+
+frontend:
+  pyramid_levels: 3
+  patch_half_size: 2
+  max_iterations: 8
+  fb_threshold_px: 0.5
+  stereo_epipolar_px: 2.5
+  grid_cols: 10
+  grid_rows: 6
+  max_features: 120
+  fast_threshold: 18
+  min_feature_dist_px: 20
+
+backend:
+  use_imu: true
+  enable_zupt: true
+  enable_wheel_prior: true
+  window_size: 7
+  max_gn_iterations: 4
+  huber_delta_px: 2.0
+  pixel_noise_sigma: 1.0
+  min_parallax_px: 12.0
+
+guard:
+  max_gyro_bias_radps: 0.25
+  max_accel_bias_mps2: 2.5
+  max_step_translation_m: 1.5
+  max_step_rotation_rad: 1.2
+  min_visual_features: 12
