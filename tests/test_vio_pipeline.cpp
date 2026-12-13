@@ -58,7 +58,7 @@ void EvalGroundTruth(double t, SE3d* t_w_b, Vec3d* vel_w, Vec3d* gyro_b, Vec3d* 
 
 void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = false, bool td = false,
                              double injected_delay = 0.0, bool check_yaw_gauge = false,
-                             bool corrupt_stereo = false, bool geometry = false) {
+                             bool corrupt_stereo = false, BackendConfig be_cfg = {}) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kDoubleSphere;
   rig.left.width = 640;
@@ -76,12 +76,7 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
   rig.t_b_c0 = SE3d(SO3d(r_bc), Vec3d(0.0, 0.04, 0.0));
   rig.t_b_c1 = SE3d(SO3d(r_bc), Vec3d(0.0, -0.04, 0.0));  // 80 mm OV9281 baseline
 
-  BackendConfig be_cfg;
   be_cfg.enable_lm = enable_lm;
-  if (geometry) {
-    be_cfg.min_rehost_keyframes = 3;
-    be_cfg.depth_uncertainty_gain = 1.;
-  }
   if (corrupt_stereo)
     be_cfg.cauchy_scale_px = 2.;
   be_cfg.inverse_depth = hosted;
@@ -168,6 +163,7 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   // Run 25 stereo frames at 10 Hz (2.5 seconds -> 1.5 m forward + 0.375 m vertical climb)
   // with 200 Hz IMU samples, exercising window sliding & QR marginalization!
+  double max_shift = 0.;
   double max_pos_err = 0.0;
   double max_rot_err_deg = 0.0;
   constexpr double kFrameDt = 0.1;
@@ -193,6 +189,17 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
     const auto flow = observe_frame(t_curr, ts_curr);
     const auto est = smoother.Update(flow, imus, std::nullopt);
     ASSERT_TRUE(est.valid_output);
+    const Vec3d shift = smoother.ConsumeLastGaugeShift();
+    if (be_cfg.height_revision_gain || be_cfg.scale_revision_gain) {
+      max_shift = std::max(max_shift, shift.norm());
+      EXPECT_LE(shift.norm(), .003001);
+      if (!be_cfg.scale_revision_gain) {
+        EXPECT_LT(shift.head<2>().norm(), 1e-7);
+      }
+      if (!be_cfg.height_revision_gain) {
+        EXPECT_LT(std::abs(shift.z()), 1e-7);
+      }
+    }
     if (rotated) {
       const auto other = rotated->Update(flow, imus, std::nullopt);
       ASSERT_TRUE(other.valid_output);
@@ -222,6 +229,9 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
     max_rot_err_deg = std::max(max_rot_err_deg, rot_err_deg);
   }
 
+  if (be_cfg.height_revision_gain || be_cfg.scale_revision_gain) {
+    EXPECT_GT(max_shift, 1e-6);
+  }
   EXPECT_LT(max_pos_err, 0.06) << "Max 3D position error over 2.5s non-flat trajectory: "
                                << max_pos_err << " m";
   EXPECT_LT(max_rot_err_deg, 1.5) << "Max attitude error: " << max_rot_err_deg << " deg";
@@ -260,7 +270,23 @@ TEST(VioPipelineTest, RobustWindowHandlesIntermittentRightCameraOutliers) {
 }
 
 TEST(VioPipelineTest, DepthWeightingAndRehostingPreserveGaugeThroughStereoOutliers) {
-  CheckNonFlatConvergence(true, true, true, false, 0., true, true, true);
+  BackendConfig cfg;
+  cfg.min_rehost_keyframes = 3;
+  cfg.depth_uncertainty_gain = 1.;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+}
+
+TEST(VioPipelineTest, GravityAlignedRevisionsRespectYawAndClimbingMotion) {
+  BackendConfig cfg;
+  cfg.gravity_alignment_sigma_mps2 = .05;
+  cfg.height_revision_gain = 1.;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, false, cfg);
+  cfg.height_revision_gain = 0.;
+  cfg.scale_revision_gain = 1.;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, false, cfg);
+  cfg.height_revision_gain = 1.;
+  cfg.gravity_alignment_sigma_mps2 = 0.;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
 }
 
 StereoRigConfig RectifiedTestRig() {
@@ -275,6 +301,19 @@ StereoRigConfig RectifiedTestRig() {
   rig.right = rig.left;
   rig.t_b_c1 = SE3d(SO3d(), Vec3d(.1, 0., 0.));
   return rig;
+}
+
+TEST(VioPipelineTest, RejectInvalidMetricSettings) {
+  const auto rig = RectifiedTestRig();
+  BackendConfig cfg;
+  cfg.gravity_alignment_sigma_mps2 = -.01;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.gravity_alignment_sigma_mps2 = 0.;
+  cfg.height_revision_gain = 1.01;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.height_revision_gain = 0.;
+  cfg.scale_revision_gain = -1.;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
 }
 
 TEST(VioPipelineTest, WeakDisparityTrustsTheHostBearingMoreThanTheNoisyRightPixel) {
@@ -815,7 +854,7 @@ TEST(VioPipelineTest, LoadsExampleYamlConfigs) {
   EXPECT_TRUE(ov_cfg.backend.enable_wheel_prior);
 }
 
-TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
+void CheckGuardRollback(bool revise) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kPinholeRadTan;
   rig.left.width = 640;
@@ -831,6 +870,10 @@ TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
   rig.t_b_c1 = SE3d(SO3d(r_bc), Vec3d(0.0, -0.05, 0.0));
 
   BackendConfig be_cfg;
+  if (revise) {
+    be_cfg.inverse_depth = be_cfg.fej = true;
+    be_cfg.scale_revision_gain = be_cfg.height_revision_gain = 1.;
+  }
   be_cfg.use_imu = true;
   be_cfg.window_size = 6;
   be_cfg.enable_zupt = false;
@@ -901,6 +944,7 @@ TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
     smoother.CommitPendingFrame();
   }
 
+  (void)smoother.ConsumeLastGaugeShift();
   // Frame 9: inject deceptive whole-image + stereo shift (+60 px left, +35 px right disparity).
   // Update(..., defer_commit=true) automatically snapshots pre-solve state; RollbackAndPropagateImu
   // restores the pre-solve snapshot cleanly without corrupting the marginalization prior.
@@ -910,6 +954,7 @@ TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
                                        std::nullopt, /*defer_commit=*/true);
   (void)bad_est;
   const auto rolled = smoother.RollbackAndPropagateImu(ts9, imus9);
+  EXPECT_TRUE(smoother.ConsumeLastGaugeShift().isZero());
   EXPECT_FALSE(rolled.valid_output);
   // Pose after rollback must stay close to true pose (no corrupted residual jump).
   SE3d gt9;
@@ -930,6 +975,14 @@ TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
     final_err = (est.t_w_b.translation() - gt_k.translation()).norm();
   }
   EXPECT_LT(final_err, 0.12) << "Post-rollback error too large: " << final_err;
+}
+
+TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
+  CheckGuardRollback(false);
+}
+
+TEST(VioPipelineTest, RollbackDiscardsUnpublishedMetricShift) {
+  CheckGuardRollback(true);
 }
 
 TEST(VioPipelineTest, RecoveryStateMachineEntersRelocAndReinitOnExtendedBlackout) {

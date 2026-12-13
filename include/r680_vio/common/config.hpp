@@ -117,6 +117,10 @@ struct BackendConfig {
   bool inverse_depth = false, fej = false, estimate_td = false;
   double depth_uncertainty_gain = 0.;  // Right-camera variance inflation for weak disparity.
   int min_rehost_keyframes = 0;  // 0 disables retaining mature tracks across oldest KF removal.
+  // Optional stationary startup specific-force prior and causal window corrections.
+  double gravity_alignment_sigma_mps2 = 0.;
+  double height_revision_gain = 0.;
+  double scale_revision_gain = 0.;
   bool hold_td_at_nominal = false;  // Matched timing ablation with the scalar fixed.
   // F6: Online time-offset residual bounds (t_imu = t_cam + t_kalibr + delta_td).
   // Struct defaults preserve uncalibrated synthetic unit tests; LoadFromYaml sets tight

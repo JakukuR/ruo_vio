@@ -185,6 +185,9 @@ class SlidingWindowSmoother {
   void TriangulateNewLandmarks(const KeyframeState& kf);
   void ReanchorLatestPoseWithPnP();
   void PruneBadLandmarks();
+  void ApplyGravityPrior(bool from_motion);
+  void ShiftGauge(const Vec3d& dp_gauge);
+  Vec3d WindowRevision(std::span<const Vec3d> before) const;
   void SolveWindow(Mat6d* latest_pose_cov);
   void MarginalizeKeyframe(int marg_idx);
   void PruneDeadLandmarks();
@@ -273,6 +276,7 @@ class SlidingWindowSmoother {
     std::optional<std::vector<TrackedFeature>> stationary_observations;
     int low_vision_streak = 0;
     int imu_quiet_streak = 0;
+    Vec3d gauge_shift = Vec3d::Zero();
     FrameId next_frame_id = 1;
   };
 

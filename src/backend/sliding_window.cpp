@@ -74,6 +74,12 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
       cam_right_(CameraModel::Create(rig_cfg.right)) {
   if (backend_cfg_.estimate_td || backend_cfg_.fej)
     backend_cfg_.inverse_depth = true;
+  const auto gain_ok = [](double x) { return x >= 0. && x <= 1.; };
+  if (!gain_ok(backend_cfg_.height_revision_gain) || !gain_ok(backend_cfg_.scale_revision_gain) ||
+      !std::isfinite(backend_cfg_.gravity_alignment_sigma_mps2) ||
+      (backend_cfg_.gravity_alignment_sigma_mps2 != 0. &&
+       backend_cfg_.gravity_alignment_sigma_mps2 < 1e-4))
+    throw std::invalid_argument("Invalid gravity uncertainty or window revision gain");
   const int support = backend_cfg_.min_rehost_keyframes;
   if (!(backend_cfg_.depth_uncertainty_gain >= 0.) ||
       !std::isfinite(backend_cfg_.depth_uncertainty_gain))
@@ -161,6 +167,7 @@ void SlidingWindowSmoother::Initialize(TimestampNs timestamp_ns, const SO3d& r_w
     auto& first = window_.front();
     first.frozen = KeyframeState::Point{first.t_w_b, first.velocity_w, first.bias};
   }
+  ApplyGravityPrior(from_motion);
   prior_residual_ = Eigen::VectorXd::Zero(kStateDim);
   prior_lin_poses_ = {window_.front().t_w_b};
   prior_lin_vels_ = {window_.front().velocity_w};
@@ -2112,6 +2119,26 @@ void SlidingWindowSmoother::OptimizeLm() {
   }
 }
 
+void SlidingWindowSmoother::ShiftGauge(const Vec3d& dp_gauge) {
+  if (dp_gauge.allFinite() && dp_gauge.squaredNorm() > 0.0) {
+    for (auto& kf : window_) {
+      kf.t_w_b.translation() -= dp_gauge;
+      if (kf.frozen)
+        kf.frozen->pose.translation() -= dp_gauge;
+      for (auto& lmo : kf.local_map_obs) {
+        lmo.p_w -= dp_gauge;
+      }
+    }
+    for (auto& [fid, lm] : landmarks_) {
+      lm.p_w -= dp_gauge;
+    }
+    for (auto& lp : prior_lin_poses_) {
+      lp.translation() -= dp_gauge;
+    }
+    pending_gauge_shift_ += dp_gauge;
+  }
+}
+
 void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
   const int n_kf = static_cast<int>(window_.size());
   const int state_size = n_kf * kStateDim + backend_cfg_.estimate_td;
@@ -2219,25 +2246,7 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
   // Shifting all window poses, landmarks, and prior linearization points by -dp_gauge leaves
   // every factor residual identically invariant while preventing long-horizon cov(p, v)
   // correlations from retroactively teleporting the latest published trajectory.
-  const Vec3d dp_gauge =
-      window_[static_cast<size_t>(anchor_idx)].t_w_b.translation() - origin_p_anchor;
-  if (dp_gauge.allFinite() && dp_gauge.squaredNorm() > 0.0) {
-    for (auto& kf : window_) {
-      kf.t_w_b.translation() -= dp_gauge;
-      if (kf.frozen)
-        kf.frozen->pose.translation() -= dp_gauge;
-      for (auto& lmo : kf.local_map_obs) {
-        lmo.p_w -= dp_gauge;
-      }
-    }
-    for (auto& [fid, lm] : landmarks_) {
-      lm.p_w -= dp_gauge;
-    }
-    for (auto& lp : prior_lin_poses_) {
-      lp.translation() -= dp_gauge;
-    }
-    pending_gauge_shift_ += dp_gauge;
-  }
+  ShiftGauge(window_[static_cast<size_t>(anchor_idx)].t_w_b.translation() - origin_p_anchor);
 
   PruneBadLandmarks();
 
@@ -3196,6 +3205,7 @@ SlidingWindowSmoother::SmootherSnapshot SlidingWindowSmoother::CaptureSnapshot()
   snap.stationary_observations = stationary_observations_;
   snap.low_vision_streak = low_vision_streak_;
   snap.imu_quiet_streak = imu_quiet_streak_;
+  snap.gauge_shift = pending_gauge_shift_;
   snap.next_frame_id = next_frame_id_;
   return snap;
 }
@@ -3216,6 +3226,7 @@ void SlidingWindowSmoother::RestoreSnapshot(SmootherSnapshot&& snap) {
   stationary_observations_ = std::move(snap.stationary_observations);
   low_vision_streak_ = snap.low_vision_streak;
   imu_quiet_streak_ = snap.imu_quiet_streak;
+  pending_gauge_shift_ = snap.gauge_shift;
   next_frame_id_ = snap.next_frame_id;
 }
 
@@ -3830,6 +3841,12 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     low_vision_streak_ = std::max(0, low_vision_streak_ - 1);
   }
 
+  std::vector<Vec3d> before;
+  if (backend_cfg_.height_revision_gain || backend_cfg_.scale_revision_gain) {
+    before.reserve(window_.size() - 1);
+    for (size_t i = 0; i + 1 < window_.size(); ++i)
+      before.push_back(window_[i].t_w_b.translation());
+  }
   Mat6d pose_cov = Mat6d::Identity() * 1e-4;
   SolveWindow(&pose_cov);
 
@@ -3842,6 +3859,10 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
       SolveWindow(&pose_cov);
     }
   }
+  // Use only the final solution, even if the edge factor triggered a second solve.
+  // The reported covariance remains conditional on the local LM gauge.
+  if (!before.empty())
+    ShiftGauge(-WindowRevision(before));
   latest_point_info_min_eig_ = ComputeLatestPointInfoMinEig();
 
   const KeyframeState& solved = window_.back();

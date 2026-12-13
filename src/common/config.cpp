@@ -219,6 +219,9 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.inverse_depth = be["inverse_depth"].as<bool>(false);
     cfg.backend.fej = be["fej"].as<bool>(false);
     cfg.backend.depth_uncertainty_gain = be["depth_uncertainty_gain"].as<double>(0.);
+    cfg.backend.gravity_alignment_sigma_mps2 = be["gravity_alignment_sigma_mps2"].as<double>(0.);
+    cfg.backend.height_revision_gain = be["height_revision_gain"].as<double>(0.);
+    cfg.backend.scale_revision_gain = be["scale_revision_gain"].as<double>(0.);
     cfg.backend.min_rehost_keyframes = be["min_rehost_keyframes"].as<int>(0);
     cfg.backend.estimate_td = be["estimate_td"].as<bool>(false);
     cfg.backend.td_prior_sigma_s = be["td_prior_sigma_s"].as<double>(0.001);

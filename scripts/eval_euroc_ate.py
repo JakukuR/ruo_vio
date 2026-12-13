@@ -50,11 +50,35 @@ def umeyama_se3(src: np.ndarray, dst: np.ndarray):
     return r, t
 
 
+def metric_diagnostics(stamps, offsets, aligned, gt):
+    """Vertical error after rigid alignment and 10 s chord error without a scale fit."""
+    vertical = np.sqrt(np.mean((aligned[:, 2] - gt[:, 2]) ** 2))
+    result = {'vertical_rmse_m': float(vertical), 'chord_pairs': 0}
+    # Use actual elapsed time. Gaps in the output must not shorten the interval.
+    if np.any(np.diff(stamps) <= 0):
+        raise ValueError('Metric diagnostics require strictly increasing timestamps')
+    valid = offsets <= 0.003
+    times = stamps[valid]
+    end = np.searchsorted(times, times + 10.0 - 1e-4)
+    start = np.flatnonzero(end < len(times))
+    start = start[abs(times[end[start]] - times[start] - 10.0) <= 1e-4]
+    if start.size:
+        def lengths(positions):
+            xyz = positions[valid]
+            return np.linalg.norm(xyz[end[start]] - xyz[start], axis=1)
+
+        diff = lengths(aligned) - lengths(gt)
+        result.update(chord_pairs=len(start), chord_rmse_m=float(np.sqrt(np.mean(diff ** 2))))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('est_tum', type=Path)
     parser.add_argument('gt_csv', type=Path)
     parser.add_argument('--max-dt', type=float, default=0.02)
+    parser.add_argument('--diagnostics', action='store_true',
+                        help='Also report vertical RMSE and 10 s displacement length RMSE')
     args = parser.parse_args()
 
     est_t, est_p = load_tum(args.est_tum)
@@ -65,6 +89,7 @@ def main():
     # Nearest-timestamp association.
     idx = np.searchsorted(gt_t, est_t)
     matched_est, matched_gt = [], []
+    stamps, offsets = [], []
     for k, i in enumerate(idx):
         best_i = None
         best_dt = args.max_dt
@@ -77,6 +102,9 @@ def main():
         if best_i is not None:
             matched_est.append(est_p[k])
             matched_gt.append(gt_p[best_i])
+            if args.diagnostics:
+                stamps.append(est_t[k])
+                offsets.append(best_dt)
 
     p_est = np.asarray(matched_est)
     p_gt = np.asarray(matched_gt)
@@ -95,6 +123,14 @@ def main():
     print(f'ATE Mean      : {float(np.mean(errs)):.4f} m')
     print(f'ATE Median    : {float(np.median(errs)):.4f} m')
     print(f'ATE Max       : {float(np.max(errs)):.4f} m')
+
+    if args.diagnostics:
+        values = metric_diagnostics(np.asarray(stamps), np.asarray(offsets), p_aligned, p_gt)
+        print(f"Vertical RMSE : {values['vertical_rmse_m']:.5f} m")
+        if values['chord_pairs']:
+            print(f"10 s chord RMSE: {values['chord_rmse_m']:.5f} m ({values['chord_pairs']} pairs)")
+        else:
+            print('10 s chord RMSE unavailable (no matching intervals)')
 
 
 if __name__ == '__main__':

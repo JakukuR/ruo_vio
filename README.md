@@ -1,5 +1,7 @@
 # ruo_vio
 
+**高度与尺度一致性**　[五条序列、消融与扰动回归](docs/metric-consistency.md) · [逐条数据](docs/metric-consistency-metrics.csv) · [独立配置](config/euroc_hf_direct_metric.yaml)
+
 **后端几何实验**　[远点深度加权与跨关键帧续接](docs/backend-geometry.md) · [逐条数据](docs/backend-geometry-metrics.csv) · [独立配置](config/euroc_hf_direct_backend.yaml)
 
 **局部地图与亚像素精修实验**　[五条序列与扰动回归](docs/direct-map.md) · [逐条数据](docs/direct-map-metrics.csv) · [独立配置](config/euroc_hf_direct_map.yaml)

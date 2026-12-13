@@ -39,6 +39,7 @@ add_library(r680_vio_core STATIC
   src/backend/initializer.cpp
   src/backend/safety_guard.cpp
   src/backend/landmark_geometry.cpp
+  src/backend/metric_consistency.cpp
   src/backend/sliding_window.cpp
   src/loop/feature_net.cpp
   src/loop/hfnet_model.cpp
