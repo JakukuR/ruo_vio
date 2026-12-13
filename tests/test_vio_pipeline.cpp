@@ -58,7 +58,7 @@ void EvalGroundTruth(double t, SE3d* t_w_b, Vec3d* vel_w, Vec3d* gyro_b, Vec3d* 
 
 void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = false, bool td = false,
                              double injected_delay = 0.0, bool check_yaw_gauge = false,
-                             bool corrupt_stereo = false) {
+                             bool corrupt_stereo = false, bool geometry = false) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kDoubleSphere;
   rig.left.width = 640;
@@ -78,6 +78,10 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   BackendConfig be_cfg;
   be_cfg.enable_lm = enable_lm;
+  if (geometry) {
+    be_cfg.min_rehost_keyframes = 3;
+    be_cfg.depth_uncertainty_gain = 1.;
+  }
   if (corrupt_stereo)
     be_cfg.cauchy_scale_px = 2.;
   be_cfg.inverse_depth = hosted;
@@ -253,6 +257,109 @@ TEST(VioPipelineTest, HostedWindowConvergence) {
 TEST(VioPipelineTest, RobustWindowHandlesIntermittentRightCameraOutliers) {
   for (bool hosted : {false, true})
     CheckNonFlatConvergence(true, hosted, hosted, false, 0., true, true);
+}
+
+TEST(VioPipelineTest, DepthWeightingAndRehostingPreserveGaugeThroughStereoOutliers) {
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, true);
+}
+
+StereoRigConfig RectifiedTestRig() {
+  StereoRigConfig rig;
+  rig.left.model = CameraModelType::kPinholeRadTan;
+  rig.left.width = 640;
+  rig.left.height = 480;
+  rig.left.fx = rig.left.fy = 300;
+  rig.left.cx = 320;
+  rig.left.cy = 240;
+  rig.left.distortion = {0., 0., 0., 0.};
+  rig.right = rig.left;
+  rig.t_b_c1 = SE3d(SO3d(), Vec3d(.1, 0., 0.));
+  return rig;
+}
+
+TEST(VioPipelineTest, WeakDisparityTrustsTheHostBearingMoreThanTheNoisyRightPixel) {
+  const auto rig = RectifiedTestRig();
+  const auto host_error = [&](double gain, double disparity) {
+    BackendConfig cfg;
+    cfg.inverse_depth = true;
+    cfg.cauchy_scale_px = 3.;
+    cfg.depth_uncertainty_gain = gain;
+    SlidingWindowSmoother smoother(cfg, rig, {});
+    OpticalFlowResult flow;
+    TrackedFeature f;
+    f.id = 1;
+    f.uv_left = {320., 240.};
+    f.uv_right = {320. - disparity, 240.5};
+    f.has_right = true;
+    flow.features.push_back(f);
+    smoother.Initialize(0, SO3d(), {}, flow);
+    const auto points = smoother.ActiveLandmarkSnapshots();
+    EXPECT_EQ(points.size(), 1u);
+    return points.at(0).mean_reproj_px;
+  };
+  EXPECT_LT(host_error(1., 2.), .90 * host_error(0., 2.));
+  EXPECT_NEAR(host_error(1., 30.), host_error(0., 30.), .002);
+}
+
+TEST(VioPipelineTest, RetainDepthThroughRightCameraDropoutWhenOldestHostLeaves) {
+  const auto rig = RectifiedTestRig();
+  BackendConfig cfg;
+  cfg.inverse_depth = cfg.fej = true;
+  cfg.use_imu = cfg.enable_zupt = false;
+  cfg.window_size = 3;
+  cfg.min_rehost_keyframes = 3;
+  cfg.depth_uncertainty_gain = 1.;
+  cfg.min_parallax_px = 0.;
+  SlidingWindowSmoother smoother(cfg, rig, {});
+  OpticalFlowResult flow;
+  for (int i = 0; i < 40; ++i) {
+    TrackedFeature f;
+    f.id = i + 1;
+    f.has_right = true;
+    f.uv_left = {200. + 35. * (i % 8), 140. + 40. * (i / 8)};
+    f.uv_right = f.uv_left - Vec2d(2. + i % 5, 0.);
+    flow.features.push_back(f);
+  }
+  flow.timestamp_ns = 1000000000LL;
+  flow.num_stereo_matches = flow.features.size();
+  smoother.Initialize(flow.timestamp_ns, SO3d(), {}, flow, Vec3d::Zero(), true);
+  for (int i = 0; i < 3; ++i) {
+    flow.timestamp_ns += 50000000;
+    for (auto& f : flow.features) {
+      ++f.age;
+      // The last track has only one surviving stereo pair.
+      f.has_right = i != 2 && !(i == 1 && f.id == 40);
+    }
+    flow.num_stereo_matches = i == 2 ? 0 : (i == 1 ? 39 : 40);
+    const auto state = smoother.Update(flow, {}, std::nullopt);
+    ASSERT_TRUE(state.valid_output);
+    ASSERT_TRUE(state.is_keyframe);
+  }
+  const auto points = smoother.ActiveLandmarkSnapshots();
+  ASSERT_EQ(points.size(), flow.features.size() - 1);
+  for (const auto& lm : points) {
+    EXPECT_NE(lm.id, 40);
+    EXPECT_EQ(lm.kf_obs_count, 3);
+    EXPECT_EQ(lm.host_kf_id, 2);
+    EXPECT_NEAR(lm.p_w.z(), 30. / (2. + (lm.id - 1) % 5), 1e-5);
+    EXPECT_LT(lm.mean_reproj_px, 1e-6);
+  }
+}
+
+TEST(VioPipelineTest, RejectInvalidBackendGeometrySettings) {
+  const auto rig = RectifiedTestRig();
+  BackendConfig cfg;
+  cfg.min_rehost_keyframes = 3;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.inverse_depth = true;
+  cfg.estimate_td = true;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.estimate_td = false;
+  cfg.min_rehost_keyframes = 2;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.min_rehost_keyframes = 0;
+  cfg.depth_uncertainty_gain = -1.;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
 }
 
 TEST(VioPipelineTest, HostedFejTrajectoryFollowsTheInitialYawGauge) {

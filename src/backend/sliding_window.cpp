@@ -72,10 +72,21 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
       imu_cfg_(imu_cfg),
       cam_left_(CameraModel::Create(rig_cfg.left)),
       cam_right_(CameraModel::Create(rig_cfg.right)) {
-  if (!(backend_cfg_.cauchy_scale_px >= 0.) || !std::isfinite(backend_cfg_.cauchy_scale_px))
-    throw std::invalid_argument("backend.cauchy_scale_px must be finite and non-negative");
   if (backend_cfg_.estimate_td || backend_cfg_.fej)
     backend_cfg_.inverse_depth = true;
+  const int support = backend_cfg_.min_rehost_keyframes;
+  if (!(backend_cfg_.depth_uncertainty_gain >= 0.) ||
+      !std::isfinite(backend_cfg_.depth_uncertainty_gain))
+    throw std::invalid_argument("backend.depth_uncertainty_gain must be finite and non-negative");
+  if (support && (support < 3 || support > backend_cfg_.window_size))
+    throw std::invalid_argument("backend.min_rehost_keyframes must be zero or in [3, window_size]");
+  if (support && (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td ||
+                  rig_cfg_.left.line_readout_time_s != 0. ||
+                  rig_cfg_.right.line_readout_time_s != 0.))
+    throw std::invalid_argument(
+        "Track retention requires inverse depth and fixed global shutter timing");
+  if (!(backend_cfg_.cauchy_scale_px >= 0.) || !std::isfinite(backend_cfg_.cauchy_scale_px))
+    throw std::invalid_argument("backend.cauchy_scale_px must be finite and non-negative");
   if (backend_cfg_.inverse_depth)
     backend_cfg_.enable_lm = true;
 }
@@ -128,7 +139,7 @@ void SlidingWindowSmoother::Initialize(TimestampNs timestamp_ns, const SO3d& r_w
   kf.bias = bias;
   kf.is_stationary = !from_motion;
   for (const auto& f : first_flow.features) {
-    kf.observations[f.id] = f;
+    kf.observations[f.id] = BackendObservation(f);
   }
 
   window_.push_back(std::move(kf));
@@ -547,7 +558,7 @@ void SlidingWindowSmoother::RefreshStationaryAnchor() {
   // Preserve the endpoint derivatives measured at this exposure. The
   // stationary detector can remain engaged during the beginning of motion.
   for (const auto& feature : *stationary_observations_)
-    anchor.observations.emplace(feature.id, feature);
+    anchor.observations.emplace(feature.id, BackendObservation(feature));
   stationary_observations_.reset();
   anchor.exposure_ns = anchor.timestamp_ns;
   // This is still the same inertial state. Keep its first-estimate
@@ -587,12 +598,28 @@ bool SlidingWindowSmoother::SetHost(Landmark& lm, const Vec3d& world, FrameId ex
       const Vec3d velocity = host_camera.so3().inverse() * world_velocity;
       lm.ray_velocity = (velocity - lm.ray * velocity.z()) / local.z();
     }
+    // Transport the frozen point separately from the current estimate.
+    // Mixing the two charts injects apparent motion when the host changes.
+    Vec3d first = local;
+    if (!initial && backend_cfg_.fej && backend_cfg_.min_rehost_keyframes &&
+        lm.host == window_.front().id) {
+      const auto old = std::find_if(window_.begin(), window_.end(),
+                                    [&](const auto& kf) { return kf.id == lm.host; });
+      if (old == window_.end())
+        return false;
+      const Vec3d first_world = (old->PoseJac() * rig_cfg_.t_b_c0) * (lm.ray_fej / lm.rho_fej);
+      first = (host.PoseJac() * rig_cfg_.t_b_c0).inverse() * first_world;
+      if (!first.allFinite() || first.z() < .2)
+        return false;
+    }
     lm.host = host.id;
     lm.ray_td = td_delta_;
 
     // The marginal prior contains poses and inertial states. A retained track
     // gets its first local inverse-depth estimate in the new host coordinates.
-    lm.rho_fej = lm.rho = 1.0 / local.z();
+    lm.rho = 1.0 / local.z();
+    lm.rho_fej = 1.0 / first.z();
+    lm.ray_fej = initial ? lm.ray : Vec3d(first / first.z());
     return true;
   }
   return false;
@@ -620,6 +647,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     cross = Eigen::VectorXd::Zero(size);
   double curvature = 1e-9 + damping, gradient = 0, cost = 0;
   const double invvar = 1.0 / std::pow(backend_cfg_.pixel_noise_sigma, 2);
+  const Vec3d& first_ray = backend_cfg_.min_rehost_keyframes ? lm.ray_fej : lm.ray;
   const double rho_j = backend_cfg_.fej && host_it->frozen ? lm.rho_fej : lm.rho;
   const auto& extr = rig_cfg_.t_b_c0;
   const Vec3d nominal_ray = lm.ray - lm.ray_velocity * lm.ray_td;
@@ -655,7 +683,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       if (!h || !visible || norm > gate)
         return;
       const Vec3d host_j =
-          extr.so3() * (backend_cfg_.fej && host_it->frozen ? lm.ray : observed_ray) +
+          extr.so3() * (backend_cfg_.fej && host_it->frozen ? first_ray : observed_ray) +
           rho_j * extr.translation();
       const SE3d& host_pose = host_it->PoseJac();
       const RowPoseEval rp_j =
@@ -2649,6 +2677,10 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
     if (lm_it == landmarks_.end() || !lm_it->second.initialized || lm_it->second.marginalized) {
       continue;
     }
+    // Retained tracks stay entirely outside this prior. The removed
+    // measurement is dropped, never reused in the new host.
+    if (marg_idx == 0 && backend_cfg_.min_rehost_keyframes && CanKeepTrack(lm_it->second))
+      continue;
     if (marg_idx > 0 && window_.back().observations.contains(fid)) {
       int rem_views = 0;
       for (int i = 0; i < n_kf; ++i) {
@@ -2688,6 +2720,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
       const int host_win_idx = static_cast<int>(host_it - window_.begin());
       const bool reserve_latest = ReserveLatestStereo(lm);
       const size_t count = window_.size() - static_cast<size_t>(reserve_latest);
+      const Vec3d& first_ray = backend_cfg_.min_rehost_keyframes ? lm.ray_fej : lm.ray;
       const double rho_j = backend_cfg_.fej && host_it->frozen ? lm.rho_fej : lm.rho;
       const auto& extr = rig_cfg_.t_b_c0;
       const Vec3d nominal_ray = lm.ray - lm.ray_velocity * lm.ray_td;
@@ -2749,7 +2782,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
             return;
           }
           const Vec3d host_j =
-              extr.so3() * (backend_cfg_.fej && host_it->frozen ? lm.ray : observed_ray) +
+              extr.so3() * (backend_cfg_.fej && host_it->frozen ? first_ray : observed_ray) +
               rho_j * extr.translation();
           const SE3d& host_pose = host_it->PoseJac();
           const RowPoseEval rp_j =
@@ -3467,7 +3500,7 @@ VioEstimate SlidingWindowSmoother::ReanchorRelocalizedPose(TimestampNs timestamp
   kf.bias = prev_bias;
   kf.is_stationary = false;
   for (const auto& f : flow.features) {
-    kf.observations[f.id] = f;
+    kf.observations[f.id] = BackendObservation(f);
   }
   window_.push_back(std::move(kf));
   TriangulateNewLandmarks(window_.back());
@@ -3728,7 +3761,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     curr.edge_factor_from_prev = *edge_factor;
   }
   for (const auto& f : flow.features) {
-    curr.observations[f.id] = f;
+    curr.observations[f.id] = BackendObservation(f);
   }
   curr.local_map_obs.assign(local_map_obs.begin(), local_map_obs.end());
 

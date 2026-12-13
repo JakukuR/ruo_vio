@@ -1,5 +1,7 @@
 # ruo_vio
 
+**后端几何实验**　[远点深度加权与跨关键帧续接](docs/backend-geometry.md) · [逐条数据](docs/backend-geometry-metrics.csv) · [独立配置](config/euroc_hf_direct_backend.yaml)
+
 **局部地图与亚像素精修实验**　[五条序列与扰动回归](docs/direct-map.md) · [逐条数据](docs/direct-map-metrics.csv) · [独立配置](config/euroc_hf_direct_map.yaml)
 
 **自适应 VIO**　[五条正常序列、抗扰动回归与消融实验](docs/adaptive-vio.md) · [完整指标](docs/adaptive-vio-metrics.csv) · [独立计时](docs/adaptive-vio-timing.csv)

@@ -133,6 +133,7 @@ class SlidingWindowSmoother {
     FrameId host = 0;
     Vec3d ray = Vec3d::Zero();
     double rho = 0.0, rho_fej = 0.0;
+    Vec3d ray_fej = Vec3d::Zero();
     Vec3d ray_velocity = Vec3d::Zero();
     double ray_td = 0.0;
     bool timed_ray = false;
@@ -179,6 +180,8 @@ class SlidingWindowSmoother {
 
   [[nodiscard]] int SelectKeyframeToMarginalize() const;
   void RejectImuInconsistentDynamicObservations();
+  TrackedFeature BackendObservation(const TrackedFeature& feature) const;
+  bool CanKeepTrack(const Landmark& lm) const;
   void TriangulateNewLandmarks(const KeyframeState& kf);
   void ReanchorLatestPoseWithPnP();
   void PruneBadLandmarks();
