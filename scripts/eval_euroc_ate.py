@@ -51,24 +51,40 @@ def umeyama_se3(src: np.ndarray, dst: np.ndarray):
 
 
 def metric_diagnostics(stamps, offsets, aligned, gt):
-    """Vertical error after rigid alignment and 10 s chord error without a scale fit."""
+    """Decompose rigidly aligned ATE and measure 10 s length and 30 s horizontal drift."""
     vertical = np.sqrt(np.mean((aligned[:, 2] - gt[:, 2]) ** 2))
-    result = {'vertical_rmse_m': float(vertical), 'chord_pairs': 0}
+    horizontal = np.sqrt(np.mean(np.sum((aligned[:, :2] - gt[:, :2]) ** 2, axis=1)))
+    result = {'horizontal_rmse_m': float(horizontal), 'vertical_rmse_m': float(vertical),
+              'chord_pairs': 0, 'horizontal_drift_pairs': 0}
     # Use actual elapsed time. Gaps in the output must not shorten the interval.
     if np.any(np.diff(stamps) <= 0):
         raise ValueError('Metric diagnostics require strictly increasing timestamps')
     valid = offsets <= 0.003
     times = stamps[valid]
-    end = np.searchsorted(times, times + 10.0 - 1e-4)
-    start = np.flatnonzero(end < len(times))
-    start = start[abs(times[end[start]] - times[start] - 10.0) <= 1e-4]
+
+    def pairs(interval):
+        end = np.searchsorted(times, times + interval - 1e-4)
+        start = np.flatnonzero(end < len(times))
+        start = start[abs(times[end[start]] - times[start] - interval) <= 1e-4]
+        return start, end[start]
+
+    start, end = pairs(10.)
     if start.size:
         def lengths(positions):
             xyz = positions[valid]
-            return np.linalg.norm(xyz[end[start]] - xyz[start], axis=1)
+            return np.linalg.norm(xyz[end] - xyz[start], axis=1)
 
         diff = lengths(aligned) - lengths(gt)
         result.update(chord_pairs=len(start), chord_rmse_m=float(np.sqrt(np.mean(diff ** 2))))
+
+    start, end = pairs(30.)
+    if start.size:
+        # Keep the one global rigid alignment. Fitting yaw to each interval
+        # would hide accumulated direction error in the displacement vector.
+        xy_error = aligned[valid, :2] - gt[valid, :2]
+        drift = xy_error[end] - xy_error[start]
+        result.update(horizontal_drift_pairs=len(start),
+                      horizontal_drift_rmse_m=float(np.sqrt(np.mean(np.sum(drift ** 2, axis=1)))))
     return result
 
 
@@ -78,7 +94,7 @@ def main():
     parser.add_argument('gt_csv', type=Path)
     parser.add_argument('--max-dt', type=float, default=0.02)
     parser.add_argument('--diagnostics', action='store_true',
-                        help='Also report vertical RMSE and 10 s displacement length RMSE')
+                        help='Report horizontal and vertical RMSE, 10 s length and 30 s horizontal drift')
     args = parser.parse_args()
 
     est_t, est_p = load_tum(args.est_tum)
@@ -126,11 +142,17 @@ def main():
 
     if args.diagnostics:
         values = metric_diagnostics(np.asarray(stamps), np.asarray(offsets), p_aligned, p_gt)
+        print(f"Horizontal RMSE: {values['horizontal_rmse_m']:.5f} m")
         print(f"Vertical RMSE : {values['vertical_rmse_m']:.5f} m")
         if values['chord_pairs']:
             print(f"10 s chord RMSE: {values['chord_rmse_m']:.5f} m ({values['chord_pairs']} pairs)")
         else:
             print('10 s chord RMSE unavailable (no matching intervals)')
+        if values['horizontal_drift_pairs']:
+            print(f"30 s XY drift RMSE: {values['horizontal_drift_rmse_m']:.5f} m "
+                  f"({values['horizontal_drift_pairs']} pairs)")
+        else:
+            print('30 s XY drift RMSE unavailable (no matching intervals)')
 
 
 if __name__ == '__main__':

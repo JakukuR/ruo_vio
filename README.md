@@ -1,5 +1,7 @@
 # ruo_vio
 
+**自适应位移修正**　[五条平均 ATE 6.84 cm、消融与扰动回归](docs/adaptive-revisions.md) · [逐条数据](docs/adaptive-revisions-metrics.csv) · [独立配置](config/euroc_hf_direct_adaptive.yaml)
+
 **高度与尺度一致性**　[五条序列、消融与扰动回归](docs/metric-consistency.md) · [逐条数据](docs/metric-consistency-metrics.csv) · [独立配置](config/euroc_hf_direct_metric.yaml)
 
 **后端几何实验**　[远点深度加权与跨关键帧续接](docs/backend-geometry.md) · [逐条数据](docs/backend-geometry-metrics.csv) · [独立配置](config/euroc_hf_direct_backend.yaml)

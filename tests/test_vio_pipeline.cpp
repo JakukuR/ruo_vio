@@ -7,6 +7,7 @@
 #include <random>
 
 #include "r680_vio/backend/initializer.hpp"
+#include "r680_vio/backend/revision_weights.hpp"
 #include "r680_vio/backend/safety_guard.hpp"
 #include "r680_vio/backend/sliding_window.hpp"
 #include "r680_vio/common/camera_model.hpp"
@@ -289,6 +290,54 @@ TEST(VioPipelineTest, GravityAlignedRevisionsRespectYawAndClimbingMotion) {
   CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
 }
 
+TEST(VioPipelineTest, WeakDepthGuardOnlyDampsLongitudinalRevision) {
+  const Vec3d track(.5, 0., 0.);
+  const Vec3d correction(.002, -.001, 0.);
+  const auto guarded = [&](double rotation, double snr) {
+    return detail::GuardLongitudinalRevision(correction, track, rotation, .2, snr);
+  };
+  EXPECT_TRUE(guarded(.2, 6.).isApprox(Vec3d(0., -.001, 0.)));
+  EXPECT_TRUE(guarded(.05, 8.).isApprox(Vec3d(.0015, -.001, 0.)));
+  EXPECT_TRUE(guarded(.2, 10.).isApprox(correction));
+  EXPECT_TRUE(guarded(0., 1.).isApprox(correction));
+  EXPECT_TRUE(detail::GuardLongitudinalRevision(correction, Vec3d::Zero(), .2, .2, 6.)
+                  .isApprox(correction));
+  const SO3d yaw = SO3d::rotZ(1.3);
+  EXPECT_TRUE(detail::GuardLongitudinalRevision(yaw * correction, yaw * track, .05, .2, 8.)
+                  .isApprox(yaw * guarded(.05, 8.)));
+}
+
+TEST(VioPipelineTest, RotationWithoutVelocityChangeRetainsStereoCorrection) {
+  EXPECT_DOUBLE_EQ(detail::TranslationExcitationWeight(0., .2, .4), 0.);
+  EXPECT_DOUBLE_EQ(detail::TranslationExcitationWeight(.5, .2, .4), .25);
+  EXPECT_DOUBLE_EQ(detail::TranslationExcitationWeight(1., .2, .4), 1.);
+  EXPECT_DOUBLE_EQ(detail::TranslationExcitationWeight(1., .2, 0.), 1.);
+  EXPECT_DOUBLE_EQ(detail::TranslationExcitationWeight(0., .2, 0.), 0.);
+}
+
+TEST(VioPipelineTest, HeightExcitationRejectsYawAndWeakMotion) {
+  const Vec3d up = Vec3d::UnitZ();
+  const Vec3d side = Vec3d::UnitX();
+  const auto weight = [&](double tilt, double dv, double seconds) {
+    return detail::HeightExcitationWeight(up, up + side * tilt, side + up * dv, seconds);
+  };
+  EXPECT_DOUBLE_EQ(weight(0., 0., 1.), 0.);
+  EXPECT_DOUBLE_EQ(weight(.1, 0., 1.), .25);
+  EXPECT_DOUBLE_EQ(weight(0., -.1, 1.), .25);
+  EXPECT_DOUBLE_EQ(weight(.2, .1, 2.), .25);
+  EXPECT_DOUBLE_EQ(weight(.4, .8, 1.), 1.);
+  EXPECT_DOUBLE_EQ(weight(.4, .8, 0.), 0.);
+  EXPECT_DOUBLE_EQ(detail::HeightExcitationWeight(side, side, .1 * side, 1.), .25);
+}
+
+TEST(VioPipelineTest, AdaptiveRevisionsPreserveYawGaugeDuringStereoOutliers) {
+  BackendConfig cfg;
+  cfg.guard_longitudinal_revision = cfg.weight_height_by_excitation = true;
+  cfg.height_revision_gain = 1.5;
+  cfg.scale_revision_gain = 1.;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+}
+
 StereoRigConfig RectifiedTestRig() {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kPinholeRadTan;
@@ -313,6 +362,17 @@ TEST(VioPipelineTest, RejectInvalidMetricSettings) {
   EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
   cfg.height_revision_gain = 0.;
   cfg.scale_revision_gain = -1.;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.scale_revision_gain = 1.;
+  cfg.weight_height_by_excitation = true;
+  cfg.height_revision_gain = 2.01;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.height_revision_gain = 2.;
+  cfg.guard_longitudinal_revision = true;
+  EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+  cfg.fej = true;
+  EXPECT_NO_THROW(SlidingWindowSmoother(cfg, rig, {}));
+  cfg.pixel_noise_sigma = 0.;
   EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
 }
 
@@ -844,6 +904,14 @@ TEST(VioPipelineTest, StationaryZuptResistsChasingLedIllusion) {
 
 TEST(VioPipelineTest, LoadsExampleYamlConfigs) {
   const std::string cfg_dir = std::string(R680_VIO_SOURCE_DIR) + "/config/";
+  const auto original = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct_metric.yaml");
+  EXPECT_FALSE(original.backend.guard_longitudinal_revision);
+  EXPECT_FALSE(original.backend.weight_height_by_excitation);
+  const auto adaptive = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct_adaptive.yaml");
+  EXPECT_TRUE(adaptive.backend.guard_longitudinal_revision);
+  EXPECT_TRUE(adaptive.backend.weight_height_by_excitation);
+  EXPECT_DOUBLE_EQ(adaptive.backend.height_revision_gain, 1.5);
+
   const auto d455_cfg = VioConfig::LoadFromYaml(cfg_dir + "d455_dark_infra.yaml");
   EXPECT_EQ(d455_cfg.rig.left.model, CameraModelType::kPinholeRadTan);
   EXPECT_EQ(d455_cfg.rig.left.width, 640);
@@ -854,7 +922,7 @@ TEST(VioPipelineTest, LoadsExampleYamlConfigs) {
   EXPECT_TRUE(ov_cfg.backend.enable_wheel_prior);
 }
 
-void CheckGuardRollback(bool revise) {
+void CheckGuardRollback(bool revise, bool adaptive = false) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kPinholeRadTan;
   rig.left.width = 640;
@@ -873,6 +941,7 @@ void CheckGuardRollback(bool revise) {
   if (revise) {
     be_cfg.inverse_depth = be_cfg.fej = true;
     be_cfg.scale_revision_gain = be_cfg.height_revision_gain = 1.;
+    be_cfg.guard_longitudinal_revision = be_cfg.weight_height_by_excitation = adaptive;
   }
   be_cfg.use_imu = true;
   be_cfg.window_size = 6;
@@ -983,6 +1052,7 @@ TEST(VioPipelineTest, SafetyGuardRollbackPreservesStateOnDeceptiveBadFrame) {
 
 TEST(VioPipelineTest, RollbackDiscardsUnpublishedMetricShift) {
   CheckGuardRollback(true);
+  CheckGuardRollback(true, true);
 }
 
 TEST(VioPipelineTest, RecoveryStateMachineEntersRelocAndReinitOnExtendedBlackout) {

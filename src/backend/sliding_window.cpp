@@ -74,8 +74,15 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
       cam_right_(CameraModel::Create(rig_cfg.right)) {
   if (backend_cfg_.estimate_td || backend_cfg_.fej)
     backend_cfg_.inverse_depth = true;
-  const auto gain_ok = [](double x) { return x >= 0. && x <= 1.; };
-  if (!gain_ok(backend_cfg_.height_revision_gain) || !gain_ok(backend_cfg_.scale_revision_gain) ||
+  if (backend_cfg_.guard_longitudinal_revision &&
+      (!backend_cfg_.inverse_depth || !(backend_cfg_.pixel_noise_sigma > 0.) ||
+       !std::isfinite(backend_cfg_.pixel_noise_sigma)))
+    throw std::invalid_argument(
+        "Longitudinal revision guard requires inverse depth and positive finite pixel noise");
+  const double max_height_gain = backend_cfg_.weight_height_by_excitation ? 2. : 1.;
+  if (!(backend_cfg_.height_revision_gain >= 0. &&
+        backend_cfg_.height_revision_gain <= max_height_gain) ||
+      !(backend_cfg_.scale_revision_gain >= 0. && backend_cfg_.scale_revision_gain <= 1.) ||
       !std::isfinite(backend_cfg_.gravity_alignment_sigma_mps2) ||
       (backend_cfg_.gravity_alignment_sigma_mps2 != 0. &&
        backend_cfg_.gravity_alignment_sigma_mps2 < 1e-4))

@@ -222,6 +222,8 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.gravity_alignment_sigma_mps2 = be["gravity_alignment_sigma_mps2"].as<double>(0.);
     cfg.backend.height_revision_gain = be["height_revision_gain"].as<double>(0.);
     cfg.backend.scale_revision_gain = be["scale_revision_gain"].as<double>(0.);
+    cfg.backend.guard_longitudinal_revision = be["guard_longitudinal_revision"].as<bool>(false);
+    cfg.backend.weight_height_by_excitation = be["weight_height_by_excitation"].as<bool>(false);
     cfg.backend.min_rehost_keyframes = be["min_rehost_keyframes"].as<int>(0);
     cfg.backend.estimate_td = be["estimate_td"].as<bool>(false);
     cfg.backend.td_prior_sigma_s = be["td_prior_sigma_s"].as<double>(0.001);

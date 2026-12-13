@@ -121,6 +121,8 @@ struct BackendConfig {
   double gravity_alignment_sigma_mps2 = 0.;
   double height_revision_gain = 0.;
   double scale_revision_gain = 0.;
+  bool guard_longitudinal_revision = false;  // Suppress poorly resolved along-track corrections.
+  bool weight_height_by_excitation = false;  // Treat height_revision_gain as a maximum (up to 2).
   bool hold_td_at_nominal = false;  // Matched timing ablation with the scalar fixed.
   // F6: Online time-offset residual bounds (t_imu = t_cam + t_kalibr + delta_td).
   // Struct defaults preserve uncalibrated synthetic unit tests; LoadFromYaml sets tight

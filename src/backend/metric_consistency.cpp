@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "r680_vio/backend/revision_weights.hpp"
+
 namespace r680_vio {
 
 void SlidingWindowSmoother::ApplyGravityPrior(bool from_motion) {
@@ -35,12 +37,26 @@ Vec3d SlidingWindowSmoother::WindowRevision(std::span<const Vec3d> before) const
       imu->MaxGyroNorm() > 8.)
     return Vec3d::Zero();
 
+  const bool guard_track =
+      backend_cfg_.guard_longitudinal_revision && backend_cfg_.scale_revision_gain > 0.;
   int stereo = 0;
+  int depths = 0;
+  double rho_sum = 0.;
   for (const auto& [id, obs] : current.observations) {
-    if (obs.has_right && last.observations.contains(id))
-      ++stereo;
-    if (stereo >= 12)
-      break;
+    if (!obs.has_right || !last.observations.contains(id))
+      continue;
+    ++stereo;
+    if (!guard_track) {
+      if (stereo >= 12)
+        break;
+      continue;
+    }
+    const auto lm = landmarks_.find(id);
+    if (lm == landmarks_.end() || !lm->second.initialized || lm->second.marginalized ||
+        lm->second.is_dynamic || !(lm->second.rho > 0.) || !std::isfinite(lm->second.rho))
+      continue;
+    rho_sum += lm->second.rho;
+    ++depths;
   }
   if (stereo < 12)
     return Vec3d::Zero();
@@ -57,8 +73,33 @@ Vec3d SlidingWindowSmoother::WindowRevision(std::span<const Vec3d> before) const
     // Separate gravity and horizontal components. This constrains changes
     // in the estimated displacement, never the altitude or the climb rate.
     const Vec3d vertical = up * up.dot(change);
-    const Vec3d correction = backend_cfg_.scale_revision_gain * (change - vertical) +
-                             backend_cfg_.height_revision_gain * vertical;
+    Vec3d horizontal = change - vertical;
+    double height_gain = backend_cfg_.height_revision_gain;
+    if (guard_track || backend_cfg_.weight_height_by_excitation) {
+      const auto& first = window_[i];
+      const Vec3d rotation = (last.t_w_b.so3() * first.t_w_b.so3().inverse()).log();
+      if (guard_track) {
+        if (depths < 12) {
+          horizontal.setZero();
+        } else {
+          const double rho = rho_sum / depths;
+          const double baseline =
+              (rig_cfg_.t_b_c0.translation() - rig_cfg_.t_b_c1.translation()).norm();
+          const double snr = baseline * rig_cfg_.left.fx * rho / backend_cfg_.pixel_noise_sigma;
+          const double trust = detail::TranslationExcitationWeight(
+              (last.velocity_w - first.velocity_w).norm(), rho, imu->MaxGyroNorm());
+          const Vec3d guarded = detail::GuardLongitudinalRevision(
+              horizontal, chord - up * up.dot(chord), rotation.norm(), rho, snr);
+          horizontal += trust * (guarded - horizontal);
+        }
+      }
+      if (backend_cfg_.weight_height_by_excitation) {
+        const double seconds = (last.timestamp_ns - first.timestamp_ns) * 1e-9;
+        height_gain *= detail::HeightExcitationWeight(up, rotation,
+                                                      last.velocity_w - first.velocity_w, seconds);
+      }
+    }
+    const Vec3d correction = backend_cfg_.scale_revision_gain * horizontal + height_gain * vertical;
     constexpr double kMaxRevisionM = .003;
     return correction * (kMaxRevisionM / std::max(kMaxRevisionM, correction.norm()));
   }
