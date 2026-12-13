@@ -1,0 +1,33 @@
+{
+  "model_sha256": "22aeb54923fb27440f543b92743052578179063eb2d71d876f08a524a73fbae9",
+  "seed": 42,
+  "inputs": {
+    "original": {
+      "commit": "b7c006600774e2522d24fb7f3180a37ea647c50a",
+      "runner_sha256": "f49a887e9a991a4f6eb8dd468880e0c5dddd80f96f53d2407bddcc30ffb23563",
+      "configuration": "tumvi_original.yaml",
+      "configuration_sha256": "27aa5daeaff29043301281bb1252f417d74f0e6c77c52d9ff205d95e3bb13f5c"
+    },
+    "joint": {
+      "commit": "7273c265f2dcd170167106fd8644be0dd6d04b27",
+      "runner_sha256": "01f2216b2bee5db9ef5ae350ff5e8ba7cd60e93e6bcddd936ae20ef3e5b4dc59",
+      "configuration": "tumvi_joint.yaml",
+      "configuration_sha256": "ba448c3f50d709508ce97bbf3e4730d08ff4aff61134098d6b43071d9895011c"
+    }
+  },
+  "cases": {
+    "normal": []
+  },
+  "calibration_sha256": "75a86682894465e1bdf17d922517c559cba5b516599bca5387146a4bf6a97135",
+  "script_sha256": "936e5d7531157cadbcfb5120561d9276f8afa01fe789c674535ada577881f259",
+  "sequence_order": {
+    "dataset-room1_512_16": [
+      "original",
+      "joint"
+    ],
+    "dataset-room2_512_16": [
+      "joint",
+      "original"
+    ]
+  }
+}
