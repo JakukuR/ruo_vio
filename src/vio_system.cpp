@@ -158,6 +158,7 @@ void StereoInertialVio::Reset() {
   last_kf_edge_points_3d_.clear();
   local_map_.clear();
   local_map_order_.clear();
+  local_map_query_tick_ = 0;
   kf_timestamps_.clear();
   latest_estimate_ = VioEstimate{};
   tracking_state_ = TrackingState::kInit;
@@ -1366,6 +1367,10 @@ std::vector<LocalMapObservation> StereoInertialVio::QueryLocalMapMicroLoop(
     // Strictly exclude any landmark still active in the sliding window or seen within the last
     // window_size keyframes (true micro-loop revisit only, never short KLT blinks).
     if (smoother_->HasActiveLandmark(fid)) continue;
+    if (latest_kf_id > lmp.last_seen_kf_id &&
+        latest_kf_id - lmp.last_seen_kf_id >
+            static_cast<FrameId>(std::max(5, config_.backend.local_map_max_kf_age)))
+      continue;
     if (latest_kf_id < lmp.last_seen_kf_id + min_revisit_gap) continue;
 
     const Vec3d p_c = t_c0_w * lmp.p_w;
@@ -1421,6 +1426,11 @@ std::vector<LocalMapObservation> StereoInertialVio::QueryLocalMapMicroLoop(
     }
     Vec3d ray;
     if (!cam_left_->Unproject(matched_uv, &ray) || ray.z() <= 0.15) continue;
+    // Multiple retired IDs may belong to the same physical corner.
+    if (std::any_of(matches.begin(), matches.end(), [&](const RawMatch& other) {
+          return (other.uv - matched_uv).squaredNorm() < 25.;
+        }))
+      continue;
     matches.push_back({c.pt, matched_uv, ray, zncc});
   }
 

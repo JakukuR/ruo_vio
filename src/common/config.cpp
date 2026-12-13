@@ -113,6 +113,8 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
     cfg.frontend.observation_noise_gain = fe["observation_noise_gain"].as<double>(0.);
+    cfg.frontend.direct_refine_gain = fe["direct_refine_gain"].as<double>(0.);
+    cfg.frontend.stereo_refine_gain = fe["stereo_refine_gain"].as<double>(0.);
     cfg.frontend.motion_consistency = fe["motion_consistency"].as<bool>(false);
     cfg.frontend.direct_interval = fe["direct_interval"].as<int>(1);
     if (cfg.frontend.direct_interval < 1 || cfg.frontend.direct_interval > 10)

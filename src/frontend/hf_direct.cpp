@@ -113,6 +113,41 @@ struct Peak {
         Consider(p, im, x, y);
   }
 
+  // One symmetric photometric update in normalized patch coordinates.
+  // Central differences use only the common interior of both patches.
+  void Polish(const Patch& ref, const cv::Mat& im, double gain) {
+    Patch cur;
+    if (!(gain > 0.) || !cur.Read(im, uv))
+      return;
+    double xx = 0, xy = 0, yy = 0, bx = 0, by = 0;
+    for (int y = 1; y < kSide - 1; ++y) {
+      for (int x = 1; x < kSide - 1; ++x) {
+        const int i = y * kSide + x;
+        auto sum = [&](int j) { return cur.zm[j] + ref.zm[j]; };
+        const double dx = .25 * (sum(i + 1) - sum(i - 1));
+        const double dy = .25 * (sum(i + kSide) - sum(i - kSide));
+        const double e = ref.zm[i] - cur.zm[i];
+        xx += dx * dx;
+        xy += dx * dy;
+        yy += dy * dy;
+        bx += dx * e;
+        by += dy * e;
+      }
+    }
+    const double det = xx * yy - xy * xy;
+    if (det < .002 * (xx + yy) || det <= 0.)
+      return;
+    const Vec2d delta((yy * bx - xy * by) / det, (xx * by - xy * bx) / det);
+    if (delta.squaredNorm() > .16)
+      return;
+    const Vec2d trial = uv + gain * delta;
+    const float value = ref.Score(im, trial);
+    if (value > score) {
+      score = value;
+      uv = trial;
+    }
+  }
+
   // Fit a full 2-D quadratic (including the mixed derivative), rejecting ridges.
   bool Refine(const Patch& p, const cv::Mat& im) {
     const int x = int(uv.x()), y = int(uv.y());
@@ -175,6 +210,9 @@ class HfDirect final : public IFeatureFrontend {
         flip_(t_rl_.rotationMatrix().topLeftCorner<2, 2>().trace() < 0),
         global_(c.loop_closure.enabled),
         focal_(c.rig.left.fx) {
+    if (!(cfg_.direct_refine_gain >= 0 && cfg_.direct_refine_gain <= 1 &&
+          cfg_.stereo_refine_gain >= 0 && cfg_.stereo_refine_gain <= 1))
+      throw std::invalid_argument("Direct patch refinement gains must be in [0, 1]");
     if (!(cfg_.observation_noise_gain >= 0 && cfg_.observation_noise_gain <= 1))
       throw std::invalid_argument("observation_noise_gain must be in [0, 1]");
     if (!backend_)
@@ -197,6 +235,8 @@ class HfDirect final : public IFeatureFrontend {
     stereo_rotation_.reset();
     probe_frames_ = 0;
     pitch_samples_.clear();
+    alignment_samples_.clear();
+    right_vertical_scale_ = 1.;
     tracks_.clear();
     previous_.release();
     stamp_ = 0;
@@ -209,6 +249,9 @@ class HfDirect final : public IFeatureFrontend {
     dynamic_frames_left_ = 0;
     exclusion_.clear();
   }
+  std::optional<HostPatchTemplate> GetHostTemplate(FeatureId id) const override;
+  bool MatchHostTemplate(const HostPatchTemplate&, const cv::Mat&, double, double, Vec2d*, double*,
+                         double*) const override;
   size_t MotionRejections() const override { return motion_rejections_; }
   bool HasNeuralBackend() const override { return true; }
   NeuralInferenceStats InferenceStats() const override { return stats_; }
@@ -227,8 +270,10 @@ class HfDirect final : public IFeatureFrontend {
   std::vector<int> exclusion_;
   std::vector<Vec2d> RejectMoving(const SO3d&, std::vector<Track>&, size_t&) const;
   void RejectOutliers(const SO3d&, std::vector<Track>&) const;
-  bool Stereo(const cv::Mat&, const cv::Mat&, Track&, double&) const;
-  void CheckStereoAlignment(std::vector<double>& estimates);
+  bool Stereo(const cv::Mat&, const cv::Mat&, Track&, Vec3d&) const;
+  void CheckStereoAlignment(const std::vector<Vec3d>& samples);
+  std::vector<Vec3d> alignment_samples_;
+  double right_vertical_scale_ = 1.;
   bool Probing() const {
     return cfg_.stereo_epipolar_px > 0 && probe_frames_ < 8 && pitch_samples_.size() < 3 &&
            t_rl_.translation().squaredNorm() > 1e-8;
@@ -253,14 +298,72 @@ class HfDirect final : public IFeatureFrontend {
   int ticks_ = 0;
 };
 
-// A small rotation about the stereo baseline shifts the epipolar curve
-// without changing disparity scale. Estimate only this observable component
-// from verified patch pairs at startup. Freeze it before normal tracking.
-void HfDirect::CheckStereoAlignment(std::vector<double>& estimates) {
+// Cache the actual keyframe patch, so its orientation agrees with the
+// camera pose stored by the local map even after a temporal host refresh.
+std::optional<HostPatchTemplate> HfDirect::GetHostTemplate(FeatureId id) const {
+  if (dynamic_frames_left_ || previous_.empty())
+    return std::nullopt;
+  const auto it =
+      std::find_if(tracks_.begin(), tracks_.end(), [id](const Track& t) { return t.f.id == id; });
+  if (it == tracks_.end() || !it->f.has_right || it->f.age < 3)
+    return std::nullopt;
+  Patch p;
+  if (!p.Read(previous_, it->f.uv_left))
+    return std::nullopt;
+  HostPatchTemplate result;
+  result.birth_uv = it->f.uv_left;
+  result.radius = kRadius;
+  result.num_pixels = kPixels;
+  std::copy(p.zm.begin(), p.zm.end(), result.tmpl_zm.begin());
+  result.tmpl_zm_norm = 1.;
+  result.valid = true;
+  return result;
+}
+
+bool HfDirect::MatchHostTemplate(const HostPatchTemplate& tmpl, const cv::Mat& left,
+                                 double min_score, double limit, Vec2d* uv, double* theta,
+                                 double* score) const {
+  if (!tmpl.valid || tmpl.radius != kRadius || tmpl.num_pixels != kPixels || !uv || !theta ||
+      !uv->allFinite() || !std::isfinite(*theta) || !std::isfinite(min_score) || !(limit > 0.) ||
+      left.type() != CV_8UC1 || left.empty() || dynamic_frames_left_ || std::abs(*theta) > .35)
+    return false;
+  Patch host;
+  std::copy_n(tmpl.tmpl_zm.begin(), kPixels, host.zm.begin());
+  Peak best;
+  best.Search(host, left, *uv, int(std::ceil(std::min(6., limit))));
+  if (best.score < .60 || !best.Refine(host, left))
+    return false;
+  best.Polish(host, left, cfg_.direct_refine_gain);
+  if ((best.uv - *uv).squaredNorm() > limit * limit)
+    return false;
+  // The newest pose must not see the same patch twice, once through
+  // the live landmark and once through an old ID in the map.
+  if (std::any_of(tracks_.begin(), tracks_.end(),
+                  [&](const Track& t) { return (t.f.uv_left - best.uv).squaredNorm() < 25.; }))
+    return false;
+  Patch aligned;
+  if (!aligned.Read(left, best.uv, *theta))
+    return false;
+  const double zncc = Eigen::Map<const Eigen::VectorXf>(host.zm.data(), kPixels)
+                          .dot(Eigen::Map<const Eigen::VectorXf>(aligned.zm.data(), kPixels));
+  if (!(zncc >= min_score) || !std::isfinite(zncc))
+    return false;
+  *uv = best.uv;
+  if (score)
+    *score = zncc;
+  return true;
+}
+
+// Estimate baseline-axis rotation first. Only attempt a richer fit after
+// three consistent votes for a significant offset. Freeze until Reset().
+void HfDirect::CheckStereoAlignment(const std::vector<Vec3d>& samples) {
   if (!Probing())
     return;
   ++probe_frames_;
-  std::erase_if(estimates, [](double x) { return !std::isfinite(x); });
+  std::vector<double> estimates;
+  for (const auto& x : samples)
+    if (x.allFinite())
+      estimates.push_back(x.z());
   if (estimates.size() < 20)
     return;
   auto median = [](std::vector<double>& v) {
@@ -275,17 +378,48 @@ void HfDirect::CheckStereoAlignment(std::vector<double>& estimates) {
   if (votes * 10 < int(estimates.size()) * 7 ||
       std::abs(pitch) * focal_ > std::min(3., cfg_.stereo_epipolar_px))
     return;
-  if (!pitch_samples_.empty() && std::abs(pitch - pitch_samples_.back()) * focal_ > .4)
+  if (!pitch_samples_.empty() && std::abs(pitch - pitch_samples_.back()) * focal_ > .4) {
     pitch_samples_.clear();
-  pitch_samples_.push_back(pitch);
-  if (pitch_samples_.size() == 3) {
-    const double angle = median(pitch_samples_);
-    if (std::abs(angle) * focal_ > .75)
-      stereo_rotation_ = SO3d::exp(angle * t_rl_.translation().normalized());
+    alignment_samples_.clear();
   }
+  pitch_samples_.push_back(pitch);
+  const Vec3d axis = t_rl_.translation().normalized();
+  for (const auto& x : samples)
+    if (x.allFinite() && std::abs(x.z() - pitch) * focal_ < .75)
+      alignment_samples_.push_back(x);
+  if (pitch_samples_.size() != 3)
+    return;
+  const double angle = median(pitch_samples_);
+  if (std::abs(angle) * focal_ <= .75)
+    return;
+  stereo_rotation_ = SO3d::exp(angle * axis);
+  // Estimate only the additional optical-axis rotation and vertical focal
+  // scale supported by cross-epipolar residuals over a wide field of view.
+  if (std::abs(axis.x()) < .95 || alignment_samples_.size() < 60 || cfg_.stereo_refine_gain <= 0)
+    return;
+  Vec3d fit(angle, 0, 0);
+  for (int iter = 0; iter < 3; iter++) {
+    Mat3d H = Mat3d::Zero();
+    Vec3d b = Vec3d::Zero();
+    for (const auto& pt : alignment_samples_) {
+      const Vec3d j(1., pt.x(), pt.y());
+      const double err = (pt.z() - j.dot(fit)) * focal_;
+      const double w = 1. / (1. + err * err / .09);
+      H += w * j * j.transpose();
+      b += w * j * pt.z();
+    }
+    if (H.determinant() < .0005 * std::pow(H(0, 0), 3))
+      return;
+    fit = H.inverse() * b;
+  }
+  if (!fit.allFinite() || std::abs(fit.x() - angle) * focal_ > .35 || std::abs(fit.y()) > .002 ||
+      std::abs(fit.z()) > .004 || std::abs(fit.z()) < .001)
+    return;
+  stereo_rotation_ = SO3d::exp(axis * fit.x() + Vec3d::UnitZ() * fit.y());
+  right_vertical_scale_ += fit.z();
 }
 
-bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, double& pitch) const {
+bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, Vec3d& alignment) const {
   auto& f = t.f;
   Vec3d ray;
   Patch p;
@@ -308,8 +442,10 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, doubl
     const double rho = lo + (hi - lo) * i / 8;
     Vec2d pos;
     Vec3d search_ray = dir + t_rl_.translation() * rho;
-    if (compensate)
+    if (compensate) {
       search_ray = *stereo_rotation_ * search_ray;
+      search_ray.y() *= right_vertical_scale_;
+    }
     if (!right_->Project(search_ray, &pos) || !pos.allFinite()) {
       valid = false;
       continue;
@@ -342,14 +478,26 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, doubl
   best.Search(p, right, seed, 1);
   if (!best.Refine(p, right) || best.score < .81f)
     return false;
+
   for (int i = 0; i < count; i++)
     if (peaks[i].score > best.score - .045 && (peaks[i].uv - best.uv).squaredNorm() > 16)
       return false;
   Vec3d xyz;
-  Vec2d uv = RightPixel(best.uv);
+  // Subpixel disparity matters most at long range. For close points
+  // viewpoint changes violate the translational patch model. Measure
+  // distance to the infinite-depth pixel, including the rig rotation.
+  if (cfg_.stereo_refine_gain > 0 && !dynamic_frames_left_) {
+    Vec2d infinity;
+    Vec3d rotated = compensate ? *stereo_rotation_ * dir : dir;
+    rotated.y() *= right_vertical_scale_;
+    if (right_->Project(rotated, &infinity) &&
+        (RightPixel(infinity) - best.uv).squaredNorm() < 144.)
+      best.Polish(p, right, cfg_.stereo_refine_gain);
+  }
   double cycle_sq;
   if (!Consistent(left, right, f.uv_left, best.uv, 0, .65, cycle_sq))
     return false;
+  Vec2d uv = RightPixel(best.uv);
   if (probing || compensate) {
     Vec3d measured;
     if (!right_->Unproject(uv, &measured))
@@ -358,10 +506,17 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, doubl
       const Vec3d axis = t_rl_.translation().normalized();
       const Vec3d normal = axis.cross(dir);
       const double slope = normal.dot(axis.cross(measured));
+      // Linearize n.dot(ray) about the nominal calibration. Dividing
+      // through by its pitch derivative yields the two other Jacobian
+      // entries and the observed pitch. Keep cycle-verified samples
+      // even if the nominal epipolar gate below rejects their depth.
       if (std::abs(slope) > .25)
-        pitch = normal.dot(measured) / slope;
+        alignment = Vec3d(normal.dot(Vec3d::UnitZ().cross(measured)), normal.y() * measured.y(),
+                          normal.dot(measured)) /
+                    slope;
     }
     // Backend observations stay in the configured, nominal right camera.
+    measured.y() /= right_vertical_scale_;
     if (compensate && !right_->Project(stereo_rotation_->inverse() * measured, &uv))
       return false;
   }
@@ -643,8 +798,14 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
                             anchor.Refine(t.host, left) && anchor.score > .85f;
       if (anchored && (anchor.uv - peak.uv).squaredNorm() > 2.25)
         continue;
-      if (anchored)
+      if (anchored) {
+        // Use the same reference for all observations until a viewpoint
+        // change forces a refresh. Do not accumulate subpixel updates
+        // from a succession of unverified short-baseline templates.
+        if (!dynamic_frames_left_ && t.f.has_right && t.point.z() > 5.)
+          anchor.Polish(t.host, left, cfg_.direct_refine_gain);
         peak.uv = anchor.uv;
+      }
       double cycle_sq;
       if (!left_->InBounds(peak.uv, kBorder) ||
           !Consistent(previous_, left, t.f.uv_left, peak.uv, roll, .65, cycle_sq))
@@ -763,12 +924,13 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
   }
   if (!gyro_delta && !tracks_.empty())
     out.velocity_reference_ns = stamp_;
-  std::vector<double> pitch(active.size(), std::numeric_limits<double>::quiet_NaN());
+  std::vector<Vec3d> alignment(active.size(),
+                               Vec3d::Constant(std::numeric_limits<double>::quiet_NaN()));
   cv::parallel_for_(cv::Range(0, int(active.size())), [&](const cv::Range& range) {
     for (int i = range.start; i < range.end; i++) {
       auto& t = active[i];
       auto& f = t.f;
-      f.has_right = Stereo(left, right, t, pitch[i]);
+      f.has_right = Stereo(left, right, t, alignment[i]);
       if (!f.has_right)
         t.point.setZero();
       if (f.has_right && parent[i] >= 0 && tracks_[parent[i]].f.has_right) {
@@ -804,7 +966,7 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
     out.mean_stereo_epipolar_err_px /= out.num_stereo_matches;
     out.mean_stereo_disparity_px /= out.num_stereo_matches;
   }
-  CheckStereoAlignment(pitch);
+  CheckStereoAlignment(alignment);
   tracks_ = std::move(active);
   previous_ = left.clone();
   stamp_ = frame.timestamp_ns;

@@ -14,7 +14,8 @@ FIELDS = ["valid", "lost", "init_s", "recoveries", "reloc_successes", "inertial_
           "segments", "hfnet_inferences", "hfnet_failures", "avg_frame_ms", "frame_p50_ms",
           "frame_p99_ms", "gyro_repairs", "accel_repairs", "notch_samples",
           "imu_timing_resets", "motion_rejections", "vibration_samples", "gyro_variance_mean",
-          "accel_variance_mean", "rotation_rmse_deg"]
+          "accel_variance_mean", "local_map_frames", "local_map_matches", "avg_track_len",
+          "stereo_epi_px", "rotation_rmse_deg"]
 
 
 def relative_motion(tum, gt_csv):
@@ -90,6 +91,8 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("sequences", type=Path, nargs="+", help="one or more .../sequence/mav0 paths")
     p.add_argument("--runner", type=Path, default=ROOT / "build/r680_vio_euroc_runner")
+    p.add_argument("--config", type=Path, default=ROOT / "config/euroc_hf_direct.yaml",
+                   help="HF direct profile to evaluate")
     p.add_argument("--reference-direct", nargs=2, type=Path, metavar=("RUNNER", "CONFIG"),
                    help="compare with a previous hf_direct build using the same local model")
     p.add_argument("--baseline", type=Path, help="runner built at bfaef44")
@@ -97,7 +100,7 @@ def main():
     p.add_argument("--stress", action="store_true", help="also test lighting and blackout on V1_03")
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
-    variants = [("hf_direct", args.runner.resolve(), ROOT / "config/euroc_hf_direct.yaml",
+    variants = [("hf_direct", args.runner.resolve(), args.config.resolve(),
                  ["--hfnet-model", args.model])]
     if args.reference_direct:
         runner, reference_config = args.reference_direct

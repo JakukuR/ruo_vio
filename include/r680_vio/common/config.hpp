@@ -68,6 +68,8 @@ struct OpticalFlowConfig {
   FrontendMode mode = FrontendMode::kKlt;
   HfNetStereoMode hfnet_stereo_mode = HfNetStereoMode::kLeftHfNetRightKlt;
   bool motion_consistency = false;
+  double direct_refine_gain = 0.;  // Fraction of the normalized photometric correction.
+  double stereo_refine_gain = 0.;  // Independently tune stereo subpixel refinement.
   double observation_noise_gain = 0.;  // Interpolate patch covariance with legacy weighting.
   int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.
   bool hfnet_subpixel_refine = true;

@@ -374,6 +374,97 @@ TEST(HfNetFrontendTest, DirectStereoUsesOneInferenceAndAssociatesBeyondPatchRadi
   EXPECT_THROW(MakeHfDirect(c, nullptr), std::runtime_error);
 }
 
+TEST(HfNetFrontendTest, DirectReusesMaturePatchButRejectsDuplicateAndFlatMatches) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.mode = FrontendMode::kHfDirect;
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  c.frontend.direct_refine_gain = .5;
+  auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  StereoFrame frame{1000000000, tex(cv::Rect(40, 0, 320, 200)), tex(cv::Rect(50, 0, 320, 200))};
+  auto result = fe->ProcessFrame(frame);
+  ASSERT_GE(result.num_stereo_matches, 30);
+  for (const auto& f : result.features)
+    EXPECT_FALSE(fe->GetHostTemplate(f.id));
+  for (int i = 0; i < 2; ++i) {
+    frame.timestamp_ns += 50000000;
+    result = fe->ProcessFrame(frame);
+  }
+  std::vector<HostPatchTemplate> templates;
+  for (const auto& f : result.features) {
+    auto patch = fe->GetHostTemplate(f.id);
+    if (!patch)
+      continue;
+    Vec2d uv = f.uv_left;
+    double theta = 0., score = 0.;
+    EXPECT_FALSE(fe->MatchHostTemplate(*patch, frame.left_gray, .87, 4.5, &uv, &theta, &score));
+    templates.push_back(*patch);
+  }
+  ASSERT_GE(templates.size(), 25u);
+  fe->Reset();
+  cv::Mat shifted;
+  tex(cv::Rect(38, 0, 320, 200)).convertTo(shifted, CV_8U, .75, 17.);
+  const cv::Mat flat(shifted.size(), CV_8UC1, cv::Scalar(50));
+  int good = 0;
+  for (const auto& patch : templates) {
+    Vec2d uv = patch.birth_uv;
+    double theta = 0., score = 0.;
+    EXPECT_FALSE(fe->MatchHostTemplate(patch, flat, .87, 4.5, &uv, &theta, &score));
+    if (fe->MatchHostTemplate(patch, shifted, .87, 4.5, &uv, &theta, &score)) {
+      EXPECT_GT(score, .98);
+      EXPECT_LT((uv - patch.birth_uv - Vec2d(2., 0.)).norm(), .15);
+      ++good;
+    }
+  }
+  EXPECT_GE(good, 25);
+  c.frontend.stereo_refine_gain = 1.01;
+  EXPECT_THROW(MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>()), std::invalid_argument);
+}
+
+TEST(HfNetFrontendTest, SubpixelDirectStereoWithExposureChange) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.mode = FrontendMode::kHfDirect;
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(41).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  auto disparity_rmse = [&](double gain, double base) {
+    c.frontend.stereo_refine_gain = gain;
+    double error = 0.;
+    int n = 0;
+    for (const double fraction : {.2, .4, .6, .8}) {
+      const double disparity = base + fraction;
+      auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+      cv::Mat right;
+      cv::getRectSubPix(tex, {320, 200}, cv::Point2f(199.5 + disparity, 99.5), right);
+      right.convertTo(right, CV_8U, .75, 17.);
+      StereoFrame frame{1000000000, tex(cv::Rect(40, 0, 320, 200)), right};
+      auto result = fe->ProcessFrame(frame);
+      EXPECT_GE(result.num_stereo_matches, 25);
+      for (const auto& f : result.features) {
+        if (!f.has_right)
+          continue;
+        const double e = f.uv_left.x() - f.uv_right.x() - disparity;
+        error += e * e;
+        ++n;
+      }
+    }
+    return std::sqrt(error / std::max(n, 1));
+  };
+  const double baseline = disparity_rmse(0., 9.);
+  const double refined = disparity_rmse(.5, 9.);
+  EXPECT_LT(refined, .05);
+  EXPECT_LT(refined, .85 * baseline);
+  // Large disparities keep the original fit.
+  EXPECT_DOUBLE_EQ(disparity_rmse(.5, 16.), disparity_rmse(0., 16.));
+}
+
 TEST(HfNetFrontendTest, NoisyRightImageOnlyAttenuatesStereoMeasurement) {
   VioConfig cfg;
   cfg.rig = MakeTestRig();
@@ -531,6 +622,38 @@ TEST(HfNetFrontendTest, DirectStereoEstimatesSmallConsistentEpipolarShiftOnlyAtS
   EXPECT_LT(run(4, -2).num_stereo_matches, 10);
   fe->Reset();
   EXPECT_LT(run(5, 2).num_stereo_matches, 10);
+}
+
+TEST(HfNetFrontendTest, StartupAlignmentReducesFieldDependentEpipolarError) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  c.frontend.stereo_refine_gain = .5;
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  const cv::Mat left = tex(cv::Rect(40, 0, 320, 200));
+  const cv::Mat right = tex(cv::Rect(50, 0, 320, 200));
+  const cv::Matx33d K(250., 0., 160., 0., 250., 100., 0., 0., 1.);
+  const double a = .007;
+  const cv::Matx33d pitch(1., 0., 0., 0., std::cos(a), -std::sin(a), 0., std::sin(a), std::cos(a));
+  cv::Matx33d changed = K;
+  changed(1, 1) *= .997;
+  cv::Mat shifted;
+  cv::warpPerspective(right, shifted, changed * pitch * K.inv(), right.size());
+  auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+  auto replay = [&](int i) {
+    return fe->ProcessFrame({1000000000 + 50000000LL * i, left, shifted});
+  };
+  EXPECT_LT(replay(0).num_stereo_matches, 10);
+  replay(1);
+  replay(2);
+  const auto aligned = replay(3);
+  EXPECT_GE(aligned.num_stereo_matches, 25);
+  EXPECT_LT(aligned.mean_stereo_epipolar_err_px, .09);
+  fe->Reset();
+  EXPECT_LT(replay(4).num_stereo_matches, 10);
 }
 
 TEST(HfNetFrontendTest, ShortOutageRestartRequiresContinuousImuAndNewStereoMotion) {
