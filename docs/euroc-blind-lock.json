@@ -1,0 +1,67 @@
+{
+  "seed": 42,
+  "model_sha256": "22aeb54923fb27440f543b92743052578179063eb2d71d876f08a524a73fbae9",
+  "inputs": {
+    "original": {
+      "commit": "b7c006600774e2522d24fb7f3180a37ea647c50a",
+      "runner_sha256": "f49a887e9a991a4f6eb8dd468880e0c5dddd80f96f53d2407bddcc30ffb23563",
+      "configuration": "config/euroc_hf_direct.yaml",
+      "configuration_sha256": "f66fed1a4334e54cd8364daa266aec28bd9113d59e62b3a30dc0c385f0344665"
+    },
+    "metric": {
+      "commit": "9e90d01cc8d6a753e561dba856bee46dbfdb57f3",
+      "runner_sha256": "111cab0494bfba67ef481ef2f25ebf3f399c92c7fca95041b237d4dfbb9630ce",
+      "configuration": "config/euroc_hf_direct_metric.yaml",
+      "configuration_sha256": "428b70550e40a17fad630d0e7cfa556381539b2fe03b16a124db33a5b6bb1983"
+    },
+    "adaptive": {
+      "commit": "d4c954c0fed52ea40aa812855580ad149a8537ea",
+      "runner_sha256": "aa6b5137d763893750ec392b70679ca0ed2d21b6016edb260fe75bd8016ceeb5",
+      "configuration": "config/euroc_hf_direct_adaptive.yaml",
+      "configuration_sha256": "9a287144b20aaae22bb53a1e864a151d7772e38c98217af6d740977148710568"
+    }
+  },
+  "sequence_order": {
+    "V1_02_medium": [
+      "original",
+      "metric",
+      "adaptive"
+    ],
+    "MH_04_difficult": [
+      "original",
+      "adaptive",
+      "metric"
+    ],
+    "V2_01_easy": [
+      "metric",
+      "original",
+      "adaptive"
+    ],
+    "MH_03_medium": [
+      "metric",
+      "adaptive",
+      "original"
+    ],
+    "MH_02_easy": [
+      "adaptive",
+      "original",
+      "metric"
+    ],
+    "MH_01_easy": [
+      "adaptive",
+      "metric",
+      "original"
+    ]
+  },
+  "cases": {
+    "normal": [],
+    "light": [
+      "--light-stress"
+    ],
+    "blackout": [
+      "--blackout-range",
+      "800",
+      "820"
+    ]
+  }
+}
