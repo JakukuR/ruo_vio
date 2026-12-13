@@ -1,0 +1,123 @@
+{
+  "seed": 42,
+  "model_sha256": "22aeb54923fb27440f543b92743052578179063eb2d71d876f08a524a73fbae9",
+  "inputs": {
+    "original": {
+      "commit": "b7c006600774e2522d24fb7f3180a37ea647c50a",
+      "runner_sha256": "f49a887e9a991a4f6eb8dd468880e0c5dddd80f96f53d2407bddcc30ffb23563",
+      "configuration": "config/euroc_hf_direct.yaml",
+      "configuration_sha256": "f66fed1a4334e54cd8364daa266aec28bd9113d59e62b3a30dc0c385f0344665"
+    },
+    "bearing": {
+      "commit": "7273c265f2dcd170167106fd8644be0dd6d04b27",
+      "runner_sha256": "01f2216b2bee5db9ef5ae350ff5e8ba7cd60e93e6bcddd936ae20ef3e5b4dc59",
+      "configuration": "euroc_hf_direct_bearing.yaml",
+      "configuration_sha256": "7559cf88f8fbf7ac4c59ad761d329846551d98f3a7aa18bad3d6f834ede7a004"
+    },
+    "patch": {
+      "commit": "7273c265f2dcd170167106fd8644be0dd6d04b27",
+      "runner_sha256": "01f2216b2bee5db9ef5ae350ff5e8ba7cd60e93e6bcddd936ae20ef3e5b4dc59",
+      "configuration": "euroc_hf_direct_patch.yaml",
+      "configuration_sha256": "c0f45104ec89abc684d962416082a4cbbe7c88cd08c2db5ae14b7c676ab54ff7"
+    },
+    "joint": {
+      "commit": "7273c265f2dcd170167106fd8644be0dd6d04b27",
+      "runner_sha256": "01f2216b2bee5db9ef5ae350ff5e8ba7cd60e93e6bcddd936ae20ef3e5b4dc59",
+      "configuration": "euroc_hf_direct_joint.yaml",
+      "configuration_sha256": "d0f241b3c6049dac3b4b0d30a4e728943aa72f2231ad54fc6dcc36d121d92dc6"
+    }
+  },
+  "cases": {
+    "normal": [],
+    "light": [
+      "--light-stress"
+    ],
+    "blackout": [
+      "--blackout-range",
+      "800",
+      "820"
+    ]
+  },
+  "development": [
+    "V1_01_easy",
+    "V1_03_difficult",
+    "MH_05_difficult",
+    "V2_02_medium",
+    "V2_03_difficult"
+  ],
+  "sequence_order": {
+    "V1_02_medium": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ],
+    "MH_04_difficult": [
+      "patch",
+      "bearing",
+      "joint",
+      "original"
+    ],
+    "V2_01_easy": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ],
+    "MH_03_medium": [
+      "patch",
+      "bearing",
+      "joint",
+      "original"
+    ],
+    "MH_02_easy": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ],
+    "MH_01_easy": [
+      "patch",
+      "bearing",
+      "joint",
+      "original"
+    ],
+    "V1_01_easy": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ],
+    "V1_03_difficult": [
+      "patch",
+      "bearing",
+      "joint",
+      "original"
+    ],
+    "MH_05_difficult": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ],
+    "V2_02_medium": [
+      "patch",
+      "bearing",
+      "joint",
+      "original"
+    ],
+    "V2_03_difficult": [
+      "original",
+      "joint",
+      "bearing",
+      "patch"
+    ]
+  },
+  "scripts": {
+    "euroc_joint.py": "271f629ee40ea8731c0f766958b95895cfe8f04f687af5d419aaedffa79ee8dc",
+    "replay_frozen_euroc.py": "7a78e9e47eb3b0b24dfbc74d92a0676d1c827afe87cfe57562ed9868a18db4e9",
+    "score_frozen_euroc.py": "b7f9726ac4993c7671c107e1897a3a10d9bc7d16407c0864c0c10317801508dd",
+    "benchmark_hf_direct.py": "eb2dbf905b1b2c5d8d294c960ba3e9416f8567eb5461730270ec797d8507def9",
+    "eval_euroc_ate.py": "b858aea16a5362933be8160e6309016ecb097451c0d9e9049bee29fdce5ea94e"
+  }
+}
