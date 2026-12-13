@@ -115,7 +115,7 @@
   },
   "scripts": {
     "euroc_joint.py": "271f629ee40ea8731c0f766958b95895cfe8f04f687af5d419aaedffa79ee8dc",
-    "replay_frozen_euroc.py": "7a78e9e47eb3b0b24dfbc74d92a0676d1c827afe87cfe57562ed9868a18db4e9",
+    "replay_frozen_euroc.py": "fd3c3f43a14dcacc0dcdbc14895fe4342282b3d55fde7641b899df5de45ba4ec",
     "score_frozen_euroc.py": "b7f9726ac4993c7671c107e1897a3a10d9bc7d16407c0864c0c10317801508dd",
     "benchmark_hf_direct.py": "eb2dbf905b1b2c5d8d294c960ba3e9416f8567eb5461730270ec797d8507def9",
     "eval_euroc_ate.py": "b858aea16a5362933be8160e6309016ecb097451c0d9e9049bee29fdce5ea94e"

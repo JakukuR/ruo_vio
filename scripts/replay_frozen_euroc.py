@@ -68,8 +68,9 @@ def replay(lock, folder, mav0, out, normal_cpus='0-3', stress_cpus='0-19'):
             metadata.write_text(json.dumps(record, indent=2) + '\n')
             print(time.strftime('%T'), 'completed', suffix, flush=True)
 
-        for label in order:
-            run(label, 'normal')
+        if 'normal' in lock['cases']:
+            for label in order:
+                run(label, 'normal')
         with ThreadPoolExecutor(max_workers=6) as pool:
             jobs = [pool.submit(run, label, case) for case in lock['cases']
                     if case != 'normal' for label in order]
