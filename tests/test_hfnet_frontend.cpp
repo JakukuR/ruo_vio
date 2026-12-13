@@ -488,6 +488,26 @@ TEST(HfNetFrontendTest, NoisyRightImageOnlyAttenuatesStereoMeasurement) {
         EXPECT_EQ(f.RightSigmaScale() > 1., gain > 0.);
     }
   }
+  cfg.frontend.patch_covariance = true;
+  auto tracker = MakeHfDirect(cfg, std::make_shared<SyntheticHfNetBackend>());
+  auto initial = tracker->ProcessFrame({1000000000, tex(cv::Rect(40, 0, 320, 200)), right});
+  ASSERT_GT(initial.num_stereo_matches, 20);
+  for (const auto& f : initial.features) {
+    EXPECT_TRUE(f.left_cov_px2.isZero());
+    if (f.has_right) {
+      EXPECT_GT(f.right_cov_px2.x(), 0.);
+      EXPECT_GE(f.right_cov_px2.x() * f.right_cov_px2.z(), std::pow(f.right_cov_px2.y(), 2));
+    }
+  }
+  auto next = tracker->ProcessFrame({1050000000, tex(cv::Rect(41, 0, 320, 200)), right});
+  int tracked = 0;
+  for (const auto& f : next.features) {
+    if (f.age > 1) {
+      EXPECT_GT(f.left_cov_px2.x(), 0.);
+      ++tracked;
+    }
+  }
+  EXPECT_GT(tracked, 10);
   cfg.frontend.observation_noise_gain = 2.;
   EXPECT_THROW(MakeHfDirect(cfg, std::make_shared<SyntheticHfNetBackend>()), std::invalid_argument);
 }

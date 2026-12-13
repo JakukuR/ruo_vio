@@ -75,6 +75,8 @@ struct TrackedFeature {
   Vec2d velocity_left = Vec2d::Zero(), velocity_right = Vec2d::Zero();
   bool has_left_velocity = false, has_right_velocity = false;
   double stereo_sigma_scale = 1.;  // Additional uncertainty from the right-eye match.
+  // Additional localization covariance in pixel^2, packed (xx, xy, yy).
+  Vec3d left_cov_px2 = Vec3d::Zero(), right_cov_px2 = Vec3d::Zero();
   double RightSigmaScale() const { return obs_sigma_scale * stereo_sigma_scale; }
   bool LeftVelocityKnown() const { return has_left_velocity || !velocity_left.isZero(0); }
   bool RightVelocityKnown() const { return has_right_velocity || !velocity_right.isZero(0); }

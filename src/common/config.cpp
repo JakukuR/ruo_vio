@@ -112,6 +112,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     } else {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
+    cfg.frontend.patch_covariance = fe["patch_covariance"].as<bool>(false);
     cfg.frontend.observation_noise_gain = fe["observation_noise_gain"].as<double>(0.);
     cfg.frontend.direct_refine_gain = fe["direct_refine_gain"].as<double>(0.);
     cfg.frontend.stereo_refine_gain = fe["stereo_refine_gain"].as<double>(0.);
@@ -216,6 +217,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.init_max_gyro_mean_radps =
         be["init_max_gyro_mean_radps"].as<double>(cfg.backend.init_max_gyro_mean_radps);
     cfg.backend.window_size = be["window_size"].as<int>(cfg.backend.window_size);
+    cfg.backend.optimize_host_bearing = be["optimize_host_bearing"].as<bool>(false);
     cfg.backend.inverse_depth = be["inverse_depth"].as<bool>(false);
     cfg.backend.fej = be["fej"].as<bool>(false);
     cfg.backend.depth_uncertainty_gain = be["depth_uncertainty_gain"].as<double>(0.);
@@ -290,6 +292,10 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
         lc["orb_vocab_path"].as<std::string>(cfg.loop_closure.orb_vocab_path);
   }
 
+  if (cfg.frontend.patch_covariance &&
+      (cfg.frontend.mode != FrontendMode::kHfDirect ||
+       !(cfg.backend.inverse_depth || cfg.backend.fej || cfg.backend.estimate_td)))
+    throw std::invalid_argument("Patch covariance requires hf_direct and hosted landmarks");
   return cfg;
 }
 

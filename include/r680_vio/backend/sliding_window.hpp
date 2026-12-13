@@ -206,6 +206,10 @@ class SlidingWindowSmoother {
     std::vector<PoseCrossBlock> cross;
     Eigen::VectorXd scalar_cross;
   };
+  static void EliminatePoint(FeatureId fid, const Vec3d& origin, const Mat3d& h_ll,
+                             const Vec3d& b_l, std::vector<PoseCrossBlock> pose_blocks,
+                             Eigen::MatrixXd& h, Eigen::VectorXd& b,
+                             std::vector<LandmarkStep>* steps);
   double BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::VectorXd* b_out,
                            double outlier_gate_px = 15.0,
                            std::vector<LandmarkStep>* steps = nullptr,

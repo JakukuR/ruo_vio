@@ -1,5 +1,7 @@
 #include "r680_vio/frontend/hf_direct.hpp"
 
+#include "r680_vio/common/patch_noise.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -75,6 +77,13 @@ struct Patch {
     }
     float n = float(sq) - float(sum) * sum / kPixels;
     return n > kPixels * 4.f ? dot / std::sqrt(n) : -2;
+  }
+
+  Vec3d Covariance(const cv::Mat& im, const Vec2d& uv) const {
+    Patch current;
+    if (!current.Read(im, uv))
+      return Vec3d::Zero();
+    return PatchCovariance<kSide>(zm.data(), current.zm.data());
   }
 
   float Score(const cv::Mat& im, const Vec2d& uv) const {
@@ -527,8 +536,12 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, Vec3d
     return false;
 
   f.uv_right = uv;
+  if (cfg_.patch_covariance)
+    f.right_cov_px2 = p.Covariance(right, best.uv);
   if (cfg_.observation_noise_gain > 0) {
-    const double excess = best.ExcessVariance(cycle_sq) + 2. * (check - uv).squaredNorm();
+    const double excess =
+        (cfg_.patch_covariance ? std::min(4., 2. * cycle_sq) : best.ExcessVariance(cycle_sq)) +
+        2. * (check - uv).squaredNorm();
     f.stereo_sigma_scale = std::sqrt(1. + cfg_.observation_noise_gain * excess);
   }
   t.point = xyz;
@@ -827,9 +840,15 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       f.age++;
       f.uv_left = peak.uv;
       f.quality_score = peak.score;
+      if (cfg_.patch_covariance) {
+        f.left_cov_px2 = (anchored ? t.host : patch).Covariance(left, peak.uv);
+        f.right_cov_px2.setZero();
+      }
       f.obs_sigma_scale = 1. + std::max(0., .94 - peak.score) * 3;
       if (cfg_.observation_noise_gain > 0) {
-        const double excess = (anchored ? anchor : peak).ExcessVariance(cycle_sq);
+        const double excess = cfg_.patch_covariance
+                                  ? std::min(4., 2. * cycle_sq)
+                                  : (anchored ? anchor : peak).ExcessVariance(cycle_sq);
         f.obs_sigma_scale *= std::sqrt(1. + cfg_.observation_noise_gain * excess);
       }
       f.stereo_sigma_scale = 1.;

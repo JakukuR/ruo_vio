@@ -1,5 +1,7 @@
 #include "r680_vio/backend/sliding_window.hpp"
 
+#include "r680_vio/common/patch_noise.hpp"
+
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/LU>
@@ -74,6 +76,9 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
       cam_right_(CameraModel::Create(rig_cfg.right)) {
   if (backend_cfg_.estimate_td || backend_cfg_.fej)
     backend_cfg_.inverse_depth = true;
+  if (backend_cfg_.optimize_host_bearing &&
+      (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td))
+    throw std::invalid_argument("Free host bearing requires inverse depth and fixed time offset");
   if (backend_cfg_.guard_longitudinal_revision &&
       (!backend_cfg_.inverse_depth || !(backend_cfg_.pixel_noise_sigma > 0.) ||
        !std::isfinite(backend_cfg_.pixel_noise_sigma)))
@@ -463,7 +468,7 @@ Vec3d SlidingWindowSmoother::WorldPoint(const Landmark& lm, double td) const {
 Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_camera,
                                                 const Vec3d& local, bool correct_time) const {
   Vec3d bearing = local / local.z();
-  // A scalar landmark cannot subsequently refine its direction. Estimate both
+  // Initialize both scalar and free-bearing landmarks by estimating both
   // angular coordinates from all observations at its triangulated host depth.
   Eigen::Matrix2d angular_hessian = Eigen::Matrix2d::Zero();
   Vec2d angular_gradient = Vec2d::Zero();
@@ -472,7 +477,7 @@ Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_c
     if (observation == frame.observations.end())
       continue;
     auto accumulate = [&](const CameraModel& camera, const SE3d& extr, const Vec2d& pixel,
-                          const Vec2d& velocity, double sigma_scale) {
+                          const Vec2d& velocity, double sigma_scale, const Vec3d& cov) {
       const SE3d relative = (frame.t_w_b * extr).inverse() * host_camera;
       const Vec3d scaled = relative.so3() * bearing + relative.translation() / local.z();
       Eigen::Matrix<double, 2, 3> projection;
@@ -482,6 +487,12 @@ Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_c
       Vec2d residual = predicted - pixel;
       if (correct_time)
         residual -= velocity * td_delta_;
+      if (!cov.isZero(0)) {
+        const Mat2d w =
+            PatchWhitener(cov, backend_cfg_.pixel_noise_sigma * std::max(1., sigma_scale));
+        residual = w * residual;
+        projection = w * projection;
+      }
       const Eigen::Matrix2d jac = projection * relative.rotationMatrix().leftCols<2>();
       const double scale = backend_cfg_.cauchy_scale_px > 0 ? std::max(1., sigma_scale) : 1.;
       const double weight =
@@ -490,10 +501,12 @@ Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_c
       angular_gradient += weight * jac.transpose() * residual;
     };
     accumulate(*cam_left_, rig_cfg_.t_b_c0, observation->second.uv_left,
-               observation->second.velocity_left, observation->second.obs_sigma_scale);
+               observation->second.velocity_left, observation->second.obs_sigma_scale,
+               observation->second.left_cov_px2);
     if (observation->second.has_right)
       accumulate(*cam_right_, rig_cfg_.t_b_c1, observation->second.uv_right,
-                 observation->second.velocity_right, observation->second.RightSigmaScale());
+                 observation->second.velocity_right, observation->second.RightSigmaScale(),
+                 observation->second.right_cov_px2);
   }
   Eigen::LDLT<Eigen::Matrix2d> solver(angular_hessian);
   if (solver.info() == Eigen::Success && solver.isPositive()) {
@@ -647,6 +660,31 @@ bool SlidingWindowSmoother::ReserveLatestStereo(const Landmark& landmark) const 
   return latest.id != landmark.host && obs != latest.observations.end() && obs->second.has_right;
 }
 
+void SlidingWindowSmoother::EliminatePoint(FeatureId fid, const Vec3d& origin, const Mat3d& h_ll,
+                                           const Vec3d& b_l,
+                                           std::vector<PoseCrossBlock> pose_blocks,
+                                           Eigen::MatrixXd& h, Eigen::VectorXd& b,
+                                           std::vector<LandmarkStep>* steps) {
+  const Eigen::LDLT<Mat3d> ldlt(h_ll);
+  if (ldlt.info() != Eigen::Success) {
+    return;
+  }
+  const Mat3d h_ll_inv = ldlt.solve(Mat3d::Identity());
+  const Vec3d h_ll_inv_bl = h_ll_inv * b_l;
+
+  for (size_t a = 0; a < pose_blocks.size(); ++a) {
+    const int oa = pose_blocks[a].kf_idx * kStateDim;
+    b.segment<6>(oa) -= pose_blocks[a].h_pl * h_ll_inv_bl;
+    const Eigen::Matrix<double, 6, 3> h_pl_inv = pose_blocks[a].h_pl * h_ll_inv;
+    for (size_t c = 0; c < pose_blocks.size(); ++c) {
+      const int oc = pose_blocks[c].kf_idx * kStateDim;
+      h.block<6, 6>(oa, oc) -= h_pl_inv * pose_blocks[c].h_pl.transpose();
+    }
+  }
+  if (steps)
+    steps->push_back({fid, origin, h_ll_inv, b_l, std::move(pose_blocks), {}});
+}
+
 double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eigen::MatrixXd* h,
                                            Eigen::VectorXd* b, std::vector<LandmarkStep>* steps,
                                            double damping, bool reserve_latest) const {
@@ -657,11 +695,19 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
   const int host_offset = (host_it - window_.begin()) * kStateDim;
   const int size = window_.size() * kStateDim + backend_cfg_.estimate_td;
   Eigen::VectorXd cross;
-  if (h)
+  const bool free_ray = backend_cfg_.optimize_host_bearing;
+  Mat3d h_ll = Mat3d::Identity() * (1.e-9 + damping);
+  Vec3d b_l = Vec3d::Zero();
+  std::vector<PoseCrossBlock> blocks;
+  if (h && !free_ray)
     cross = Eigen::VectorXd::Zero(size);
+  if (h && free_ray)
+    blocks.reserve(window_.size());
   double curvature = 1e-9 + damping, gradient = 0, cost = 0;
   const double invvar = 1.0 / std::pow(backend_cfg_.pixel_noise_sigma, 2);
-  const Vec3d& first_ray = backend_cfg_.min_rehost_keyframes ? lm.ray_fej : lm.ray;
+  const Vec3d& first_ray = (backend_cfg_.min_rehost_keyframes || backend_cfg_.optimize_host_bearing)
+                               ? lm.ray_fej
+                               : lm.ray;
   const double rho_j = backend_cfg_.fej && host_it->frozen ? lm.rho_fej : lm.rho;
   const auto& extr = rig_cfg_.t_b_c0;
   const Vec3d nominal_ray = lm.ray - lm.ray_velocity * lm.ray_td;
@@ -675,7 +721,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       continue;
     auto camera_factor = [&](const CameraModel& camera, const CameraIntrinsics& intr,
                              const SE3d& camera_extr, const Vec2d& uv, const Vec2d& velocity,
-                             bool velocity_known, double sigma_scale) {
+                             bool velocity_known, double sigma_scale, const Vec3d& cov) {
       const double obs_invvar = invvar / std::pow(std::max(1.0, sigma_scale), 2);
       const bool timed = backend_cfg_.estimate_td && lm.timed_ray && velocity_known;
       const Vec3d observed_ray = timed ? ray_current : nominal_ray;
@@ -691,6 +737,10 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       Vec2d error = Vec2d::Zero();
       if (visible)
         error = predicted - uv - velocity * (timed ? td_delta_ : 0.0);
+      const Mat2d w =
+          PatchWhitener(cov, backend_cfg_.pixel_noise_sigma * std::max(1., sigma_scale));
+      if (!cov.isZero(0))
+        error = w * error;
       const double norm = visible ? error.norm() : gate;
       const PixelLoss loss(backend_cfg_, sigma_scale);
       cost += obs_invvar * loss.Cost(std::min(norm, gate));
@@ -713,6 +763,8 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       Vec2d unused;
       if (!camera.Project(local, &unused, &proj))
         return;
+      if (!cov.isZero(0))
+        proj = w * proj;
       Eigen::Matrix<double, 2, 6> jhost, jtarget;
       jhost.leftCols<3>() = rho_j * proj * rot;
       jtarget.leftCols<3>() = -jhost.leftCols<3>();
@@ -722,6 +774,29 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
           proj * rot * ((host_pose * extr).translation() - target_cam_j.translation());
       const double weight = loss.Weight(norm) * obs_invvar;
 
+      // Parameters (bearing_x, bearing_y, rho). The host's own left
+      // observation now constrains the same ray as every other view.
+      Eigen::Matrix<double, 2, 3> j_l;
+      if (free_ray) {
+        j_l.leftCols<2>() = proj * rot * (host_pose * extr).rotationMatrix().leftCols<2>();
+        j_l.col(2) = depth;
+        h_ll += weight * j_l.transpose() * j_l;
+        b_l += weight * j_l.transpose() * error;
+      }
+      auto add_cross = [&](int offset, const Eigen::Matrix<double, 2, 6>& jac) {
+        if (!free_ray) {
+          cross.segment<6>(offset) += weight * jac.transpose() * depth;
+          return;
+        }
+        const int index_kf = offset / kStateDim;
+        auto it = std::find_if(blocks.begin(), blocks.end(),
+                               [&](const auto& p) { return p.kf_idx == index_kf; });
+        if (it == blocks.end()) {
+          blocks.push_back({index_kf});
+          it = std::prev(blocks.end());
+        }
+        it->h_pl += weight * jac.transpose() * j_l;
+      };
       auto add_target_block = [&](int target_idx, const Eigen::Matrix<double, 2, 6>& jt_blk) {
         const int offset = target_idx * kStateDim;
         const Eigen::Matrix<double, 6, 6> off = weight * jhost.transpose() * jt_blk;
@@ -729,12 +804,12 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
         h->block<6, 6>(host_offset, offset) += off;
         h->block<6, 6>(offset, host_offset) += off.transpose();
         b->segment<6>(offset) += weight * jt_blk.transpose() * error;
-        cross.segment<6>(offset) += weight * jt_blk.transpose() * depth;
+        add_cross(offset, jt_blk);
       };
 
       h->block<6, 6>(host_offset, host_offset) += weight * jhost.transpose() * jhost;
       b->segment<6>(host_offset) += weight * jhost.transpose() * error;
-      cross.segment<6>(host_offset) += weight * jhost.transpose() * depth;
+      add_cross(host_offset, jhost);
 
       Eigen::Matrix<double, 2, 6> jt_a = jtarget;
       Eigen::Matrix<double, 2, 6> jt_b = Eigen::Matrix<double, 2, 6>::Zero();
@@ -761,7 +836,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       if (timed) {
         const int time = size - 1;
         const Vec2d jt =
-            proj * rot * (host_pose * extr).rotationMatrix() * lm.ray_velocity - velocity;
+            proj * rot * (host_pose * extr).rotationMatrix() * lm.ray_velocity - w * velocity;
         (*h)(time, time) += weight * jt.squaredNorm();
         (*b)[time] += weight * jt.dot(error);
         cross[time] += weight * jt.dot(depth);
@@ -782,13 +857,17 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     const auto& feature = found->second;
     const bool age_ok_for_td = feature.age >= backend_cfg_.td_min_track_age;
     camera_factor(*cam_left_, rig_cfg_.left, extr, feature.uv_left, feature.velocity_left,
-                  age_ok_for_td && feature.LeftVelocityKnown(), feature.obs_sigma_scale);
+                  age_ok_for_td && feature.LeftVelocityKnown(), feature.obs_sigma_scale,
+                  feature.left_cov_px2);
     if (feature.has_right)
       camera_factor(*cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
                     feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
-                    feature.RightSigmaScale());
+                    feature.RightSigmaScale(), feature.right_cov_px2);
   }
-  if (h) {
+  if (h && free_ray) {
+    EliminatePoint(lm.id, Vec3d(lm.ray.x(), lm.ray.y(), lm.rho), h_ll, b_l, std::move(blocks), *h,
+                   *b, steps);
+  } else if (h) {
     const double inverse = 1.0 / curvature;
     *b -= cross * (inverse * gradient);
     for (int col = 0; col < size; ++col)
@@ -1905,24 +1984,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
     if (!linearize)
       continue;
     h_ll.diagonal().array() += landmark_damping;
-    const Eigen::LDLT<Mat3d> ldlt(h_ll);
-    if (ldlt.info() != Eigen::Success) {
-      continue;
-    }
-    const Mat3d h_ll_inv = ldlt.solve(Mat3d::Identity());
-    const Vec3d h_ll_inv_bl = h_ll_inv * b_l;
-
-    for (size_t a = 0; a < pose_blocks.size(); ++a) {
-      const int oa = pose_blocks[a].kf_idx * kStateDim;
-      b.segment<6>(oa) -= pose_blocks[a].h_pl * h_ll_inv_bl;
-      const Eigen::Matrix<double, 6, 3> h_pl_inv = pose_blocks[a].h_pl * h_ll_inv;
-      for (size_t c = 0; c < pose_blocks.size(); ++c) {
-        const int oc = pose_blocks[c].kf_idx * kStateDim;
-        h.block<6, 6>(oa, oc) -= h_pl_inv * pose_blocks[c].h_pl.transpose();
-      }
-    }
-    if (steps)
-      steps->push_back({fid, p_w, h_ll_inv, b_l, std::move(pose_blocks), {}});
+    EliminatePoint(fid, p_w, h_ll, b_l, std::move(pose_blocks), h, b, steps);
   }
 
   // 6. Short-term local map micro-loop reprojection factors: applied ONLY to the newest frame
@@ -2090,6 +2152,21 @@ void SlidingWindowSmoother::OptimizeLm() {
               rhs += block.h_pl.transpose() * delta.segment<6>(block.kf_idx * kStateDim);
             const Vec3d displacement = -step.inverse * rhs;
             predicted += 0.5 * damping * displacement.squaredNorm();
+            if (backend_cfg_.optimize_host_bearing) {
+              auto& lm = landmarks_.at(step.id);
+              lm.ray.head<2>() = step.origin.head<2>() + displacement.head<2>();
+              lm.rho = std::clamp(step.origin.z() + displacement.z(), 1e-4, 5.);
+              const double actual = lm.rho - step.origin.z();
+              const double clipped = actual - displacement.z();
+              // Adjust predicted reduction for the constrained depth increment.
+              if (clipped != 0.)
+                predicted +=
+                    .5 * damping * (actual * actual - displacement.z() * displacement.z()) -
+                    .5 * clipped * clipped * step.inverse.inverse()(2, 2);
+              finite = finite && displacement.allFinite();
+              max_landmark_step = std::max(max_landmark_step, displacement.norm());
+              continue;
+            }
             auto& position = landmarks_.at(step.id).p_w;
             position = step.origin + displacement;
             finite = finite && position.allFinite();
@@ -2113,7 +2190,11 @@ void SlidingWindowSmoother::OptimizeLm() {
           for (const auto& step : steps) {
             if (step.scalar_cross.size())
               landmarks_.at(step.id).rho = step.origin.x();
-            else
+            else if (backend_cfg_.optimize_host_bearing) {
+              auto& lm = landmarks_.at(step.id);
+              lm.ray.head<2>() = step.origin.head<2>();
+              lm.rho = step.origin.z();
+            } else
               landmarks_.at(step.id).p_w = step.origin;
           }
         }
@@ -2726,7 +2807,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
     }
 
     if (backend_cfg_.inverse_depth) {
-      // 1-DoF inverse-depth landmark eliminated via exact O(k) Householder reflection on J_rho.
+      // Use the same landmark dimension and FEJ point as the live Schur system.
       const Landmark& lm = lm_it->second;
       const auto host_it = std::find_if(window_.begin(), window_.end(),
                                         [&](const auto& state) { return state.id == lm.host; });
@@ -2736,14 +2817,17 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
       const int host_win_idx = static_cast<int>(host_it - window_.begin());
       const bool reserve_latest = ReserveLatestStereo(lm);
       const size_t count = window_.size() - static_cast<size_t>(reserve_latest);
-      const Vec3d& first_ray = backend_cfg_.min_rehost_keyframes ? lm.ray_fej : lm.ray;
+      const Vec3d& first_ray =
+          (backend_cfg_.min_rehost_keyframes || backend_cfg_.optimize_host_bearing) ? lm.ray_fej
+                                                                                    : lm.ray;
       const double rho_j = backend_cfg_.fej && host_it->frozen ? lm.rho_fej : lm.rho;
       const auto& extr = rig_cfg_.t_b_c0;
       const Vec3d nominal_ray = lm.ray - lm.ray_velocity * lm.ray_td;
       const Vec3d ray_current = nominal_ray + lm.ray_velocity * td_delta_;
 
       const int max_rows = num_views * 2;
-      Eigen::VectorXd j_rho(max_rows);
+      const bool free_ray = backend_cfg_.optimize_host_bearing;
+      Eigen::MatrixXd j_point(max_rows, free_ray ? 3 : 1);
       Eigen::VectorXd e_l(max_rows);
       // Map each touched keyframe to a compact local block index to avoid full-width QR work.
       std::vector<int> touched_kfs;
@@ -2777,7 +2861,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
         }
         auto add_cam = [&](const CameraModel& camera, const CameraIntrinsics& intr,
                            const SE3d& camera_extr, const Vec2d& uv, const Vec2d& velocity,
-                           bool velocity_known, double sigma_scale) {
+                           bool velocity_known, double sigma_scale, const Vec3d& cov) {
           const bool timed = backend_cfg_.estimate_td && lm.timed_ray && velocity_known;
           const Vec3d observed_ray = timed ? ray_current : nominal_ray;
           const Vec3d host_scaled = extr.so3() * observed_ray + lm.rho * extr.translation();
@@ -2792,7 +2876,11 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
           if (!camera.Project(scaled, &predicted)) {
             return;
           }
-          const Vec2d error = predicted - uv - velocity * (timed ? td_delta_ : 0.0);
+          Vec2d error = predicted - uv - velocity * (timed ? td_delta_ : 0.0);
+          const Mat2d w =
+              PatchWhitener(cov, backend_cfg_.pixel_noise_sigma * std::max(1., sigma_scale));
+          if (!cov.isZero(0))
+            error = w * error;
           const double norm = error.norm();
           if (norm > 15.0) {
             return;
@@ -2817,6 +2905,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
             return;
           }
 
+          if (!cov.isZero(0))
+            proj = w * proj;
           const double sqrt_w = std::sqrt(PixelLoss(backend_cfg_, sigma_scale).Weight(norm)) *
                                 inv_px_sigma / std::max(1.0, sigma_scale);
           Eigen::Matrix<double, 2, 6> jhost, jtarget;
@@ -2827,7 +2917,10 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
           const Vec2d depth =
               proj * rot * ((host_pose * extr).translation() - target_cam_j.translation());
 
-          j_rho.segment<2>(k_rows) = sqrt_w * depth;
+          if (free_ray)
+            j_point.block<2, 2>(k_rows, 0) =
+                sqrt_w * proj * rot * (host_pose * extr).rotationMatrix().leftCols<2>();
+          j_point.block<2, 1>(k_rows, free_ray ? 2 : 0) = sqrt_w * depth;
           e_l.segment<2>(k_rows) = sqrt_w * error;
           j_x.block<2, 6>(k_rows, host_local_slot * 6) += sqrt_w * jhost;
 
@@ -2849,7 +2942,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
           }
           if (timed && local_td_col >= 0) {
             const Vec2d jt =
-                proj * rot * (host_pose * extr).rotationMatrix() * lm.ray_velocity - velocity;
+                proj * rot * (host_pose * extr).rotationMatrix() * lm.ray_velocity - w * velocity;
             j_x.block<2, 1>(k_rows, local_td_col) += sqrt_w * jt;
           }
           k_rows += 2;
@@ -2858,40 +2951,49 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
         const auto& feature = found->second;
         const bool age_ok_for_td = feature.age >= backend_cfg_.td_min_track_age;
         add_cam(*cam_left_, rig_cfg_.left, extr, feature.uv_left, feature.velocity_left,
-                age_ok_for_td && feature.LeftVelocityKnown(), feature.obs_sigma_scale);
+                age_ok_for_td && feature.LeftVelocityKnown(), feature.obs_sigma_scale,
+                feature.left_cov_px2);
         if (feature.has_right) {
           add_cam(*cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
                   feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
-                  feature.RightSigmaScale());
+                  feature.RightSigmaScale(), feature.right_cov_px2);
         }
       }
 
       if (k_rows >= 2) {
-        const Eigen::VectorXd v = j_rho.head(k_rows);
-        const double sigma = v.norm();
-        if (sigma > 1e-6) {
-          // Exact 1-DoF Householder reflection: Q^T v = [-s, 0, ..., 0]^T.
-          Eigen::VectorXd u = v;
-          const double s = (u(0) >= 0.0) ? sigma : -sigma;
-          u(0) += s;
+        // Apply one reflection per observable landmark coordinate, also
+        // handling tracks with no depth parallax without a fake depth prior.
+        int rank = 0;
+        for (int col = 0; col < j_point.cols() && rank < k_rows; ++col) {
+          const int rows = k_rows - rank;
+          Eigen::VectorXd u = j_point.col(col).segment(rank, rows);
+          const double sigma = u.norm();
+          if (!(sigma > 1e-6))
+            continue;
+          u(0) += (u(0) >= 0.0) ? sigma : -sigma;
           const double beta = 2.0 / u.squaredNorm();
-          auto j_sub = j_x.topRows(k_rows);
-          auto e_sub = e_l.head(k_rows);
+          for (int next = col + 1; next < j_point.cols(); ++next) {
+            auto v = j_point.col(next).segment(rank, rows);
+            v.noalias() -= (beta * u.dot(v)) * u;
+          }
+          auto j_sub = j_x.middleRows(rank, rows);
+          auto e_sub = e_l.segment(rank, rows);
           const Eigen::RowVectorXd u_jx = u.transpose() * j_sub;
           j_sub.noalias() -= (beta * u) * u_jx;
           e_sub.noalias() -= (beta * u.dot(e_sub)) * u;
-
-          const int keep_rows = k_rows - 1;
+          ++rank;
+        }
+        const int keep_rows = k_rows - rank;
+        if (keep_rows > 0 && (rank > 0 || free_ray)) {
           const int row0 = alloc_rows(keep_rows);
-          for (size_t s_idx = 0; s_idx < touched_kfs.size(); ++s_idx) {
-            const int dst_col = kf_col[static_cast<size_t>(touched_kfs[s_idx])];
+          for (size_t slot = 0; slot < touched_kfs.size(); ++slot) {
+            const int dst_col = kf_col[static_cast<size_t>(touched_kfs[slot])];
             aug.block(row0, dst_col, keep_rows, 6) =
-                j_sub.block(1, static_cast<int>(s_idx) * 6, keep_rows, 6);
+                j_x.block(rank, static_cast<int>(slot) * 6, keep_rows, 6);
           }
-          if (local_td_col >= 0 && td_col >= 0) {
-            aug.block(row0, td_col, keep_rows, 1) = j_sub.block(1, local_td_col, keep_rows, 1);
-          }
-          aug.block(row0, col_e, keep_rows, 1) = e_sub.tail(keep_rows);
+          if (local_td_col >= 0 && td_col >= 0)
+            aug.block(row0, td_col, keep_rows, 1) = j_x.block(rank, local_td_col, keep_rows, 1);
+          aug.block(row0, col_e, keep_rows, 1) = e_l.segment(rank, keep_rows);
         }
       }
       marginalized_landmarks->push_back(fid);

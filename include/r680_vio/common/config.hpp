@@ -70,6 +70,7 @@ struct OpticalFlowConfig {
   bool motion_consistency = false;
   double direct_refine_gain = 0.;  // Fraction of the normalized photometric correction.
   double stereo_refine_gain = 0.;  // Independently tune stereo subpixel refinement.
+  bool patch_covariance = false;
   double observation_noise_gain = 0.;  // Interpolate patch covariance with legacy weighting.
   int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.
   bool hfnet_subpixel_refine = true;
@@ -114,6 +115,7 @@ struct OpticalFlowConfig {
 
 struct BackendConfig {
   bool enable_lm = false;
+  bool optimize_host_bearing = false;
   bool inverse_depth = false, fej = false, estimate_td = false;
   double depth_uncertainty_gain = 0.;  // Right-camera variance inflation for weak disparity.
   int min_rehost_keyframes = 0;  // 0 disables retaining mature tracks across oldest KF removal.

@@ -12,6 +12,7 @@
 #include "r680_vio/backend/sliding_window.hpp"
 #include "r680_vio/common/camera_model.hpp"
 #include "r680_vio/common/config.hpp"
+#include "r680_vio/common/patch_noise.hpp"
 #include "r680_vio/vio_system.hpp"
 
 namespace r680_vio {
@@ -59,7 +60,8 @@ void EvalGroundTruth(double t, SE3d* t_w_b, Vec3d* vel_w, Vec3d* gyro_b, Vec3d* 
 
 void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = false, bool td = false,
                              double injected_delay = 0.0, bool check_yaw_gauge = false,
-                             bool corrupt_stereo = false, BackendConfig be_cfg = {}) {
+                             bool corrupt_stereo = false, BackendConfig be_cfg = {},
+                             bool correlated_noise = false) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kDoubleSphere;
   rig.left.width = 640;
@@ -134,6 +136,12 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
         }
         f.has_right = true;
         ++flow.num_stereo_matches;
+      }
+      if (correlated_noise) {
+        f.left_cov_px2 = Vec3d(.25, -.5, 1.);
+        f.right_cov_px2 = Vec3d(1., .5, .25);
+        f.uv_left += Vec2d(.5, -1.) * (px_noise(rng) / .3);
+        f.uv_right += Vec2d(1., .5) * (px_noise(rng) / .3);
       }
       if (injected_delay != 0.0) {
         const double phase = t * 9.0 + i;
@@ -459,6 +467,49 @@ TEST(VioPipelineTest, RejectInvalidBackendGeometrySettings) {
   cfg.min_rehost_keyframes = 0;
   cfg.depth_uncertainty_gain = -1.;
   EXPECT_THROW(SlidingWindowSmoother(cfg, rig, {}), std::invalid_argument);
+}
+
+TEST(VioPipelineTest, PatchWhiteningPreservesCorrelationAndScalarFloor) {
+  const Vec3d cov(2., -.8, .5);
+  const Mat2d w = PatchWhitener(cov, 1.25);
+  Mat2d obs{{2., -.8}, {-.8, .5}};
+  obs.diagonal().array() += 1.25 * 1.25;
+  EXPECT_TRUE((w * obs * w.transpose()).isApprox(Mat2d::Identity() * (1.25 * 1.25), 1.e-12));
+  EXPECT_TRUE(PatchWhitener(Vec3d::Zero(), 1.).isIdentity());
+  EXPECT_TRUE(PatchWhitener(Vec3d(1., 2., 1.), 1.).isIdentity());
+}
+
+TEST(VioPipelineTest, ApertureUncertaintyFollowsTheEdge) {
+  Eigen::VectorXf horizontal(81), vertical(81), reference(81);
+  for (int y = 0; y < 9; ++y)
+    for (int x = 0; x < 9; ++x) {
+      horizontal[y * 9 + x] = std::sin(y);
+      vertical[y * 9 + x] = std::sin(x);
+      reference[y * 9 + x] = std::sin(y + .25);
+    }
+  for (auto* p : {&horizontal, &vertical, &reference}) {
+    p->array() -= p->mean();
+    p->normalize();
+  }
+  const Vec3d h = PatchCovariance<9>(reference.data(), horizontal.data());
+  const Vec3d v = PatchCovariance<9>(horizontal.data(), vertical.data());
+  const Vec3d precise = PatchCovariance<9>(horizontal.data(), horizontal.data());
+  EXPECT_GT(h.x(), h.z());
+  EXPECT_GT(v.z(), v.x());
+  EXPECT_GT(h.z(), precise.z());
+  EXPECT_NEAR(h.y(), 0., 1.e-8);
+  EXPECT_TRUE(precise.allFinite());
+  EXPECT_LE(precise.x(), 81. / 12.);
+}
+
+TEST(VioPipelineTest, FreeBearingPreservesGaugeThroughMarginalizationAndStereoOutliers) {
+  BackendConfig cfg;
+  cfg.optimize_host_bearing = true;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg, true);
+  cfg.estimate_td = true;
+  EXPECT_THROW((SlidingWindowSmoother(cfg, StereoRigConfig{}, ImuNoiseConfig{})),
+               std::invalid_argument);
 }
 
 TEST(VioPipelineTest, HostedFejTrajectoryFollowsTheInitialYawGauge) {
@@ -904,6 +955,12 @@ TEST(VioPipelineTest, StationaryZuptResistsChasingLedIllusion) {
 
 TEST(VioPipelineTest, LoadsExampleYamlConfigs) {
   const std::string cfg_dir = std::string(R680_VIO_SOURCE_DIR) + "/config/";
+  const auto base = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct.yaml");
+  EXPECT_FALSE(base.backend.optimize_host_bearing);
+  EXPECT_FALSE(base.frontend.patch_covariance);
+  const auto joint = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct_joint.yaml");
+  EXPECT_TRUE(joint.backend.optimize_host_bearing);
+  EXPECT_TRUE(joint.frontend.patch_covariance);
   const auto original = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct_metric.yaml");
   EXPECT_FALSE(original.backend.guard_longitudinal_revision);
   EXPECT_FALSE(original.backend.weight_height_by_excitation);
