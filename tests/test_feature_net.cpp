@@ -63,6 +63,23 @@ TEST(FeatureNetTest, PublishedScoreMapRetainsProbabilityAndImageCoordinates) {
   EXPECT_NEAR(features.local_descriptors.col(0).norm(), 1.0F, 1e-5F);
 }
 
+TEST(FeatureNetTest, BoundedDatabaseRetainsOnlyRecentFeatures) {
+  HfNetPostProcConfig cfg;
+  cfg.max_database_frames = 2;
+  HfNetLoopDetector db(cfg);
+  for (int i = 1; i <= 3; ++i) {
+    LoopKeyframeFeatures f;
+    f.frame_id = i;
+    db.AddKeyframe(std::move(f));
+  }
+  EXPECT_EQ(db.DatabaseSize(), 2u);
+  EXPECT_FALSE(db.Find(1));
+  EXPECT_TRUE(db.Find(2));
+  EXPECT_TRUE(db.Find(3));
+  db.Reset();
+  EXPECT_FALSE(db.Find(3));
+}
+
 TEST(FeatureNetTest, MissingModelAllowsOrbFallback) {
   OnnxBackendConfig config;
   config.model_path = "nonexistent-hfnet-model.onnx";

@@ -118,7 +118,10 @@ InitResult VioInitializer::TryInitialize() const {
 
   // Reject stationary initialization if robot is moving/shaking or accel norm is unphysical.
   const double accel_norm = accel_mean.norm();
-  if (accel_norm < 7.0 || accel_norm > 12.5 || accel_var > 0.5 || gyro_var > 0.05) {
+  // A constant yaw rate also has zero variance. Large DC rates are not credible
+  // settled gyro biases. Let stereo-inertial initialization handle that motion.
+  if (gyro_mean.norm() > config_.init_max_gyro_mean_radps || accel_norm < 7.0 || accel_norm > 12.5 ||
+      accel_var > 0.5 || gyro_var > 0.05) {
     return result;
   }
 

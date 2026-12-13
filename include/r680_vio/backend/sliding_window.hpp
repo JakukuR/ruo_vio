@@ -75,7 +75,8 @@ class SlidingWindowSmoother {
 
   // F4: Re-anchors the sliding window at a relocalized pose in the same odom frame.
   [[nodiscard]] VioEstimate ReanchorRelocalizedPose(TimestampNs timestamp_ns, const SE3d& t_w_b,
-                                                    const OpticalFlowResult& flow);
+                                                    const OpticalFlowResult& flow,
+                                                    const Vec3d& velocity_w = Vec3d::Zero());
 
   [[nodiscard]] bool IsPriorHealthy() const;
   [[nodiscard]] double LatestPointInfoMinEigenvalue() const noexcept {

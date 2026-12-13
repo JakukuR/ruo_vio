@@ -1,0 +1,33 @@
+# Starter config for the RDK X5 toolchain. Validate on hardware before deployment.
+model_parameters:
+  onnx_model: ./hfnet-x5-local.onnx
+  march: bayes-e
+  output_model_file_prefix: hfnet_x5_local
+  working_dir: ./x5_local_build
+  node_info:
+    pred/local_head/detector/Conv_1/BiasAdd:
+      OutputType: int16
+      'ON': BPU
+    pred/local_head/descriptor/Conv_1/BiasAdd:
+      OutputType: int16
+      'ON': BPU
+input_parameters:
+  input_name: gray
+  input_type_rt: gray
+  input_layout_rt: NHWC
+  input_type_train: gray
+  input_layout_train: NCHW
+  norm_type: no_preprocess
+calibration_parameters:
+  cal_data_dir: ./cal
+  cal_data_type: float32
+  calibration_type: max
+  max_percentile: 0.99999
+compiler_parameters:
+  compile_mode: latency
+  optimize_level: O2
+  core_num: 1
+  jobs: 3
+  input_source:
+    gray: ddr
+  debug: false

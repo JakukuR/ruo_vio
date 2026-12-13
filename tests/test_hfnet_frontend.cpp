@@ -1,3 +1,5 @@
+#include "r680_vio/frontend/hf_direct.hpp"
+#include "r680_vio/vio_system.hpp"
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -327,6 +329,234 @@ TEST(HfNetFrontendTest, RealPublishedModelOptionAAndB) {
     const auto kf = fe.NeuralStereoFeatures(2, f2.timestamp_ns);
     EXPECT_EQ(kf.global_descriptor.size(), 4096);
     EXPECT_NEAR(kf.global_descriptor.norm(), 1.0F, 1e-4F);
+  }
+}
+
+TEST(HfNetFrontendTest, DirectStereoUsesOneInferenceAndAssociatesBeyondPatchRadius) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.mode = FrontendMode::kHfDirect;
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  auto backend = std::make_shared<SyntheticHfNetBackend>();
+  auto fe = MakeHfDirect(c, backend);
+  // Use non-periodic texture and a calibrated disparity, with no gyro seed.
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  auto image = [&](int left) { return tex(cv::Rect(40 - left, 0, 320, 200)); };
+  StereoFrame frame{1000000000, image(0), image(-10)};
+  auto f1 = fe->ProcessFrame(frame);
+  ASSERT_GE(f1.num_stereo_matches, 30);
+  backend->SetShiftAndJitter({20, 0}, {1, 0});
+  frame = {1050000000, image(20), image(10)};
+  auto f2 = fe->ProcessFrame(frame);
+  ASSERT_GE(f2.num_temporal_inliers, 30);
+  auto kf = fe->NeuralStereoFeatures(2, frame.timestamp_ns);
+  ASSERT_EQ(kf.has_3d.size(), f2.features.size());
+  int count = 0;
+  for (size_t i = 0; i < kf.has_3d.size(); i++) {
+    auto& f = f2.features[i];
+    EXPECT_EQ(f.id, kf.feature_ids[i]);
+    if (!kf.has_3d[i] || f.age < 2)
+      continue;
+    ++count;
+    EXPECT_NEAR(kf.keypoints_3d_cam[i].z(), 2.5, .08);
+    EXPECT_NEAR(f.velocity_left.x(), 400, 5);
+    EXPECT_NEAR(f.velocity_right.x(), 400, 5);
+  }
+  EXPECT_GT(count, 25);
+  EXPECT_EQ(backend->call_count(), 2);
+  EXPECT_EQ(backend->global_false_calls(), 2);
+  EXPECT_TRUE(fe->NeuralStereoFeatures(3, frame.timestamp_ns - 1).has_3d.empty());
+  fe->Reset();
+  EXPECT_TRUE(fe->NeuralStereoFeatures(2, frame.timestamp_ns).has_3d.empty());
+  EXPECT_THROW(MakeHfDirect(c, nullptr), std::runtime_error);
+}
+
+TEST(HfNetFrontendTest, DirectStereoRejectsFlatRightInsteadOfForgingDepth) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.loop_closure.enabled = true;
+  auto backend = std::make_shared<SyntheticHfNetBackend>();
+  auto fe = MakeHfDirect(c, backend);
+  StereoFrame frame{1000000000, MakeTexturedImage(320, 200, 0, 0), cv::Mat::zeros(200, 320, CV_8U)};
+  auto f = fe->ProcessFrame(frame);
+  EXPECT_GE(f.features.size(), 30u);
+  EXPECT_EQ(f.num_stereo_matches, 0);
+  auto kf = fe->NeuralStereoFeatures(1, frame.timestamp_ns);
+  EXPECT_EQ(kf.global_descriptor.size(), 4096);
+  EXPECT_EQ(backend->call_count(), 1);
+  EXPECT_EQ(backend->global_false_calls(), 0);
+}
+
+TEST(HfNetFrontendTest, ConstantTurnIsNotStaticGyroBias) {
+  VioInitializer init(BackendConfig{});
+  for (int i = 0; i < 120; ++i) {
+    init.AddImuSample({i * 5000000LL, {0, 0, .2}, {0, 0, kGravityMagnitude}});
+  }
+  EXPECT_FALSE(init.TryInitialize().initialized);
+}
+
+TEST(HfNetFrontendTest, PredictionRejectsGapsAndMatchesIncrementalInterpolation) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.guard.min_visual_features = 0;
+  c.edge_aligner.mode = EdgeAlignerMode::kOff;
+  StereoInertialVio vio(c);
+  const TimestampNs base = 1000000000;
+  const Vec3d g(0, 0, kGravityMagnitude);
+  for (int i = -110; i <= 0; i++)
+    vio.PushImu({base + i * 5000000LL, Vec3d::Zero(), g});
+  cv::Mat black = cv::Mat::zeros(200, 320, CV_8U);
+  ASSERT_TRUE(vio.PushStereo({base + 2000000, black, black}).valid_output);
+  for (int i = 1; i <= 25; i++) {
+    auto ts = base + i * 5000000LL;
+    vio.PushImu({ts, {.2, .1, i * .05}, g});
+    auto a = vio.PredictLatestOdometry(), b = vio.PredictOdometry(ts);
+    ASSERT_TRUE(a && b);
+    EXPECT_LT((a->t_w_b.inverse() * b->t_w_b).log().norm(), 1e-10);
+    EXPECT_LT((a->velocity_w - b->velocity_w).norm(), 1e-10);
+    if (i == 1) {
+      EXPECT_NEAR(a->t_w_b.so3().log().z(), .003 * .035, 1e-10);
+    }
+  }
+  vio.PushImu({base + 375000000, Vec3d::Zero(), g});
+  EXPECT_FALSE(vio.PredictLatestOdometry());
+  EXPECT_FALSE(vio.PredictOdometry(base + 375000000));
+  EXPECT_FALSE(vio.PredictOdometry(base + 126000000));
+}
+
+TEST(HfNetFrontendTest, DirectRefreshOnDropAndHalfTurnDoesNotModifyInputs) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.rig.right.cx = 319 - c.rig.right.cx;
+  c.rig.right.cy = 199 - c.rig.right.cy;
+  c.rig.t_b_c1 = SE3d(SO3d::exp({0, 0, std::acos(-1.)}), Vec3d(0.10, 0, 0));
+  c.frontend.direct_interval = 5;
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  auto backend = std::make_shared<SyntheticHfNetBackend>();
+  auto fe = MakeHfDirect(c, backend);
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  auto make_frame = [&](TimestampNs stamp, int shift) {
+    cv::Mat right;
+    cv::rotate(tex(cv::Rect(50 - shift, 0, 320, 200)), right, cv::ROTATE_180);
+    return StereoFrame{stamp, tex(cv::Rect(40 - shift, 0, 320, 200)), right};
+  };
+  auto frame = make_frame(1000000000, 0);
+  cv::Mat reference = frame.right_gray.clone();
+  ASSERT_GT(fe->ProcessFrame(frame).num_stereo_matches, 30);
+  EXPECT_EQ(cv::norm(reference, frame.right_gray, cv::NORM_INF), 0.);
+  EXPECT_GT(fe->ProcessFrame(make_frame(1050000000, 0)).num_temporal_inliers, 30);
+  EXPECT_EQ(backend->call_count(), 1);
+  backend->SetShiftAndJitter({20, 0}, {1, 0});
+  auto fast = fe->ProcessFrame(make_frame(1100000000, 20));
+  EXPECT_EQ(backend->call_count(), 2);
+  EXPECT_GT(fast.num_temporal_inliers, 30);
+  EXPECT_GT(fast.num_stereo_matches, 30);
+  EXPECT_TRUE(fe->ProcessFrame(frame).features.empty());
+  EXPECT_EQ(backend->call_count(), 2);
+}
+
+TEST(HfNetFrontendTest, RealLocalOnlyExportRunsDirectAndRejectsGlobalRetrieval) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP() << "Set R680_TEST_HFNET_LOCAL to the two-output ONNX model";
+  VioConfig cfg;
+  cfg.rig = MakeTestRig();
+  cfg.frontend.mode = FrontendMode::kHfDirect;
+  cfg.loop_closure.onnx_model_path = path;
+  OnnxBackendConfig options;
+  options.model_path = path;
+  auto backend = LoadHfNetBackend(options);
+  ASSERT_TRUE(backend);
+  ASSERT_FALSE(backend->HasGlobalHead());
+  auto fe = MakeHfDirect(cfg, backend);
+  StereoFrame frame{1000000000, MakeTexturedImage(320, 200, 0, 0),
+                    MakeTexturedImage(320, 200, -10, 0)};
+  EXPECT_GT(fe->ProcessFrame(frame).features.size(), 10u);
+  EXPECT_EQ(fe->InferenceStats().successful, 1u);
+  EXPECT_EQ(fe->NeuralStereoFeatures(0, frame.timestamp_ns).global_descriptor.size(), 0);
+  cfg.loop_closure.enabled = true;
+  EXPECT_THROW({ StereoInertialVio vio(cfg); }, std::runtime_error);
+}
+
+TEST(HfNetFrontendTest, DirectStereoEstimatesSmallConsistentEpipolarShiftOnlyAtStartup) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+  cv::Mat tex(210, 360, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  auto run = [&](int i, int offset) {
+    return fe->ProcessFrame({1000000000 + 50000000LL * i, tex(cv::Rect(5, 4, 320, 200)),
+                             tex(cv::Rect(15, 4 + offset, 320, 200))});
+  };
+  EXPECT_LT(run(0, 2).num_stereo_matches, 10);
+  run(1, 2);
+  run(2, 2);
+  EXPECT_GT(run(3, 2).num_stereo_matches, 25);
+  EXPECT_LT(run(4, -2).num_stereo_matches, 10);
+  fe->Reset();
+  EXPECT_LT(run(5, 2).num_stereo_matches, 10);
+}
+
+TEST(HfNetFrontendTest, ShortOutageRestartRequiresContinuousImuAndNewStereoMotion) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP() << "Set R680_TEST_HFNET_LOCAL to the two-output ONNX model";
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.mode = FrontendMode::kHfDirect;
+  c.frontend.max_features = 100;
+  c.frontend.min_feature_dist_px = 12;
+  c.frontend.direct_interval = 3;
+  c.loop_closure.onnx_model_path = path;
+  c.edge_aligner.mode = EdgeAlignerMode::kOff;
+  c.backend.enable_local_map_reproj = false;
+  c.guard.direct_restart_horizon_s = 1.5;
+  c.guard.degraded_max_frames = 3;
+  cv::Mat old_scene(200, 360, CV_8UC1), new_scene(200, 360, CV_8UC1);
+  cv::RNG rng(823);
+  for (auto image : {&old_scene, &new_scene}) {
+    rng.fill(*image, cv::RNG::UNIFORM, 0, 255);
+    for (int j = 0; j < 180; ++j)
+      cv::rectangle(
+          *image,
+          {rng.uniform(0, 340), rng.uniform(0, 180), rng.uniform(6, 24), rng.uniform(6, 24)},
+          cv::Scalar(rng.uniform(0, 2) * 255), cv::FILLED);
+    cv::GaussianBlur(*image, *image, {5, 5}, 1.);
+  }
+  const cv::Mat black = cv::Mat::zeros(200, 360, CV_8U);
+  for (bool dropout : {false, true}) {
+    StereoInertialVio vio(c);
+    const TimestampNs start = 1000000000;
+    int sample = -110;
+    auto push = [&](int k, const cv::Mat& img) {
+      for (; sample <= 10 * k; ++sample) {
+        if (dropout && sample > 10 && sample < 20)
+          continue;
+        vio.PushImu({start + sample * 5000000LL, Vec3d::Zero(), {0, 0, kGravityMagnitude}});
+      }
+      return vio.PushStereo(
+          {start + k * 50000000LL, img(cv::Rect(5, 0, 320, 200)), img(cv::Rect(15, 0, 320, 200))});
+    };
+    auto initial = push(0, old_scene);
+    ASSERT_TRUE(initial.valid_output) << initial.tracked_features << "/" << initial.stereo_features;
+    for (int i = 1; i <= 5; ++i)
+      EXPECT_FALSE(push(i, black).valid_output);
+    ASSERT_EQ(vio.RelocEntryCount(), 1u);
+    EXPECT_FALSE(push(6, new_scene).valid_output);
+    EXPECT_EQ(push(7, new_scene).valid_output, !dropout);
+    EXPECT_EQ(vio.InertialRestartCount(), dropout ? 0u : 1u);
+    EXPECT_EQ(vio.RelocSuccessCount(), 0u);
+    vio.Reset();
+    EXPECT_EQ(vio.InertialRestartCount(), 0u);
   }
 }
 

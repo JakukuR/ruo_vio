@@ -1,5 +1,9 @@
 # ruo_vio
 
+**无 KLT 入口**　[复现说明、实测与局限](docs/hf-direct.md) · [EuRoC 参数](config/euroc_hf_direct.yaml) · [直接匹配前端](src/frontend/hf_direct.cpp)
+
+使用 `frontend.mode: hf_direct` 启用 HF-Net 局部描述子、双向归一化图像块匹配和五关键帧滑窗。下方的 Hybrid 架构图与既有板端数据属于原方案。
+
 面向嵌入式机器人（RDK X5 / ARM64 / x86）的 **C++20 双目惯性里程计与全局闭环 SLAM 核心库**（Stereo-Inertial VIO + Dual-Rate 200 Hz Odometry + Local-Map Micro-Loop + Async HF-Net/g2o Loop Closure）。
 
 设计参考 **Project Aria SLAM / VINS / MSCKF / FAST-LIVO-RS** 的工程与数学思路：在消费级小基线双目与低成本 MEMS IMU 上实现 **200 Hz 低延迟里程计**、抗光照突变/弱纹理、抗特征身份漂移（Host-SE(2) 锚定光流 + 局域地图微闭环），并原生支持 **RDK X5 Horizon BPU (`hbDNN`)** 与 **ONNX Runtime** 两种神经特征加速后端。
@@ -197,23 +201,19 @@ R680_TEST_HFNET_MODEL=/path/to/hfnet_320x200.bin \
 ### 4.4 离线数据集评测（EuRoC MAV）
 
 ```bash
-# 1) 跑 EuRoC 序列并输出 TUM 轨迹
-./build/r680_vio_euroc_runner \
-  --config config/euroc_hybrid_default.yaml \
-  --dataset /path/to/EuRoC/V1_01_easy/mav0 \
-  --output /tmp/v1_01_traj.tum
-
-# 2) 计算 SE(3) 对齐 ATE RMSE
-python3 scripts/eval_euroc_ate.py \
-  --est /tmp/v1_01_traj.tum \
-  --gt /path/to/EuRoC/V1_01_easy/mav0/state_groundtruth_estimate0/data.csv
+# 已按 4.2 启用 ONNX Runtime，Python 环境需安装 onnx、onnxruntime、numpy
+python3 scripts/export_hfnet_local.py /path/to/original.onnx build/hfnet-local.onnx
+MAV=/path/to/EuRoC/V1_01_easy/mav0
+./build/r680_vio_euroc_runner config/euroc_hf_direct.yaml "$MAV" /tmp/v1_01_traj.tum \
+  --hfnet-model build/hfnet-local.onnx --rng-seed 42
+python3 scripts/eval_euroc_ate.py /tmp/v1_01_traj.tum "$MAV/state_groundtruth_estimate0/data.csv"
 ```
 
 ---
 
 ### 4.5 生产级双速率流式 Runner（`vio_las2_runner`）
 
-`vio_las2_runner` 通过 `stdin` 接收二进制双目 + IMU 流，并在 `stdout` 实时输出 **200 Hz `I` 位姿行**与 **视觉关键帧 `F` 行**（均已对齐到重力 `+Z` 朝上的 REP-103 坐标系）：
+`vio_las2_runner` 通过 `stdin` 接收二进制双目 + IMU 流，并在异步模式下向 `stdout` 输出 **IMU 预测 `I` 行**与 **视觉更新 `F` 行**（均已对齐到重力 `+Z` 朝上的 REP-103 坐标系）：
 
 ```bash
 ./build/vio_las2_runner \
@@ -229,8 +229,9 @@ python3 scripts/eval_euroc_ate.py \
 ```
 
 - **二进制输入包格式（Little-Endian）**：`PacketHeader { int64 ts_ns; uint32 num_imu; }` + `num_imu × { int64 ts_ns; double wx, wy, wz, ax, ay, az; }` + `left_gray (W×H u8)` + `right_gray (W×H u8)`。
+- 使用 `--async-imu-odom` 时，可将 `num_imu` 的最高位置 1，低 31 位存样本数，后面只发 IMU 样本，省略两张图。单样本即时发送使用 `0x80000001`，图像到达时再发计数为 0 的普通双目包。每 50 ms 打包 10 条 IMU 会造成输出突发。
 - **双速率输出格式**：
-  - `I <stamp_ns> <ox oy oz oqx oqy oqz oqw> <mx my mz mqx mqy mqz mqw> <vx vy vz>`（200 Hz IMU 实时前向预测，不阻塞于 BA）
+  - `I <stamp_ns> <ox oy oz oqx oqy oqz oqw> <mx my mz mqx mqy mqz mqw> <vx vy vz>`（基于连续 IMU 的前向预测，实际节奏取决于上游送包和调度）
   - `F <fid> <stamp_ns> <done_ns> <valid> <state> <tracked> <stereo> <odom_pose(7)> <map_pose(7)> <loops> <local_map_matches> <vio_ms>`（异步双目 VIO 更新）
 
 ---
@@ -239,7 +240,7 @@ python3 scripts/eval_euroc_ate.py \
 
 | 参数路径 | 默认值 | 作用 |
 |---|---|---|
-| `frontend.mode` | `hybrid` | `klt`（纯光流）或 `hybrid`（KLT + 异步 HF-Net 补点） |
+| `frontend.mode` | `hybrid` | `hf_direct`（无 KLT）、`hfnet`、`klt` 或 `hybrid` |
 | `frontend.enable_host_anchored_klt` | `true` | 开启宿主帧 SE(2) 锚定 IC-KLT，抑制长程特征身份漂移 |
 | `frontend.stereo_cycle_max_px` | `1.0` | 双目双向环检阈值（像素），过滤错误视差 |
 | `frontend.enable_exposure_comp_klt` | `true` | 开启帧间曝光补偿，提升明暗突变鲁棒性 |

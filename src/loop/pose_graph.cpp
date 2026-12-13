@@ -565,7 +565,6 @@ void AsyncLoopClosureManager::Reset() {
   std::lock_guard<std::mutex> state_lock(state_mutex_);
   detector_.Reset();
   pose_graph_.Reset();
-  feature_store_.clear();
   pending_loop_.reset();
   loop_count_.store(0);
   std::lock_guard<std::mutex> publish(correction_mutex_);
@@ -596,7 +595,7 @@ std::vector<std::pair<FrameId, SE3d>> AsyncLoopClosureManager::AllOptimizedPoses
 std::optional<SE3d> AsyncLoopClosureManager::TryRelocalize(
     const LoopKeyframeFeatures& query_kf) const {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  if (query_kf.global_descriptor.size() == 0 || feature_store_.empty()) {
+  if (query_kf.global_descriptor.size() == 0 || detector_.DatabaseSize() == 0) {
     return std::nullopt;
   }
   LoopKeyframeFeatures probe = query_kf;
@@ -604,11 +603,11 @@ std::optional<SE3d> AsyncLoopClosureManager::TryRelocalize(
   probe.frame_id = std::numeric_limits<FrameId>::max() / 2;
   const auto candidates = detector_.QueryLoop(probe, 5);
   for (const auto& cand : candidates) {
-    const auto it = feature_store_.find(cand.match_frame_id);
-    if (it == feature_store_.end()) {
+    const auto* match = detector_.Find(cand.match_frame_id);
+    if (!match) {
       continue;
     }
-    const auto verified = verifier_.Verify(probe, it->second, cand);
+    const auto verified = verifier_.Verify(probe, *match, cand);
     if (!verified.valid) {
       continue;
     }
@@ -657,11 +656,11 @@ void AsyncLoopClosureManager::WorkerLoop(std::stop_token stoken) {
         const auto candidates = detector_.QueryLoop(kf_feats, 3);
         bool added_loop = false;
         for (const auto& cand : candidates) {
-          const auto it = feature_store_.find(cand.match_frame_id);
-          if (it == feature_store_.end()) {
+          const auto* match = detector_.Find(cand.match_frame_id);
+          if (!match) {
             continue;
           }
-          const auto verified = verifier_.Verify(kf_feats, it->second, cand);
+          const auto verified = verifier_.Verify(kf_feats, *match, cand);
           if (!verified.valid) {
             continue;
           }
@@ -706,7 +705,7 @@ void AsyncLoopClosureManager::WorkerLoop(std::stop_token stoken) {
           std::lock_guard<std::mutex> publish(correction_mutex_);
           t_map_odom_ = pose_graph_.MapFromOdom();
         }
-        feature_store_[job.id] = kf_feats;
+        kf_feats.frame_id = job.id;
         detector_.AddKeyframe(std::move(kf_feats));
       }
     }

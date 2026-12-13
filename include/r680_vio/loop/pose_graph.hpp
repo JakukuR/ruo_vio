@@ -174,7 +174,6 @@ class AsyncLoopClosureManager {
   // The odometry thread reads the published correction while g2o is optimizing.
   mutable std::mutex correction_mutex_;
   mutable std::mutex state_mutex_;
-  std::unordered_map<FrameId, LoopKeyframeFeatures> feature_store_;
   std::optional<std::pair<VerifiedLoopConstraint, SE3d>> pending_loop_;
   SE3d t_map_odom_;
   std::atomic<size_t> loop_count_{0};

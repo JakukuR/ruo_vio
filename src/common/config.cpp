@@ -87,7 +87,9 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
 
   if (const auto fe = root["frontend"]) {
     const std::string fe_mode = fe["mode"].as<std::string>("klt");
-    if (fe_mode == "hfnet") {
+    if (fe_mode == "hf_direct") {
+      cfg.frontend.mode = FrontendMode::kHfDirect;
+    } else if (fe_mode == "hfnet") {
       cfg.frontend.mode = FrontendMode::kHfNet;
     } else if (fe_mode == "hybrid") {
       cfg.frontend.mode = FrontendMode::kHybrid;
@@ -104,6 +106,9 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     } else {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
+    cfg.frontend.direct_interval = fe["direct_interval"].as<int>(1);
+    if (cfg.frontend.direct_interval < 1 || cfg.frontend.direct_interval > 10)
+      throw std::runtime_error("direct_interval must be in [1,10]");
     cfg.frontend.hfnet_subpixel_refine =
         fe["hfnet_subpixel_refine"].as<bool>(cfg.frontend.hfnet_subpixel_refine);
     cfg.frontend.hfnet_search_radius_px =
@@ -198,6 +203,8 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.enable_zupt = be["enable_zupt"].as<bool>(cfg.backend.enable_zupt);
     cfg.backend.enable_wheel_prior =
         be["enable_wheel_prior"].as<bool>(cfg.backend.enable_wheel_prior);
+    cfg.backend.init_max_gyro_mean_radps =
+        be["init_max_gyro_mean_radps"].as<double>(cfg.backend.init_max_gyro_mean_radps);
     cfg.backend.window_size = be["window_size"].as<int>(cfg.backend.window_size);
     cfg.backend.inverse_depth = be["inverse_depth"].as<bool>(false);
     cfg.backend.fej = be["fej"].as<bool>(false);
@@ -235,10 +242,14 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
         g["max_step_translation_m"].as<double>(cfg.guard.max_step_translation_m);
     cfg.guard.max_step_rotation_rad =
         g["max_step_rotation_rad"].as<double>(cfg.guard.max_step_rotation_rad);
+    cfg.guard.direct_restart_horizon_s = g["direct_restart_horizon_s"].as<double>(0.);
+    if (!(cfg.guard.direct_restart_horizon_s >= 0 && cfg.guard.direct_restart_horizon_s <= 1.5))
+      throw std::runtime_error("direct_restart_horizon_s must be in [0,1.5]");
     cfg.guard.min_visual_features = g["min_visual_features"].as<int>(cfg.guard.min_visual_features);
   }
 
   if (const auto lc = root["loop_closure"]) {
+    cfg.loop_closure.max_database_frames = lc["max_database_frames"].as<size_t>(0);
     cfg.loop_closure.enabled = lc["enabled"].as<bool>(cfg.loop_closure.enabled);
     cfg.loop_closure.min_query_interval_s =
         lc["min_query_interval_s"].as<double>(cfg.loop_closure.min_query_interval_s);

@@ -183,11 +183,11 @@ double Percentile(std::vector<double> vals, double q) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   if (argc < 4) {
     std::cerr << "Usage: " << argv[0]
               << " <config.yaml> <euroc_mav0_dir> <output_tum.txt>"
-                 " [--frontend klt|hfnet|hybrid] [--hybrid-interval <N>] [--hfnet-stereo klt|dual]"
+                 " [--frontend klt|hfnet|hybrid|hf_direct] [--hybrid-interval <N>] [--hfnet-stereo klt|dual]"
                  " [--no-hfnet-refine] [--hfnet-threads <N>] [--hfnet-size <WxH>]"
                  " [--hfnet-search-radius <px>] [--start-frame <N>] [--inject-bad-frame <N>]"
                  " [--light-stress] [--edge-mode off|adaptive|always] [--no-imu]"
@@ -247,7 +247,9 @@ int main(int argc, char** argv) {
       config.backend.use_imu = false;
     } else if (arg == "--frontend" && i + 1 < argc) {
       const std::string fm = argv[++i];
-      if (fm == "hfnet") {
+      if (fm == "hf_direct") {
+        config.frontend.mode = r680_vio::FrontendMode::kHfDirect;
+      } else if (fm == "hfnet") {
         config.frontend.mode = r680_vio::FrontendMode::kHfNet;
       } else if (fm == "hybrid") {
         config.frontend.mode = r680_vio::FrontendMode::kHybrid;
@@ -623,6 +625,7 @@ int main(int argc, char** argv) {
             << ", mean_recovery_s=" << vio.MeanRecoveryTimeS()
             << ", reloc_entries=" << vio.RelocEntryCount()
             << ", reloc_successes=" << vio.RelocSuccessCount()
+            << ", inertial_restarts=" << vio.InertialRestartCount()
             << ", segments=" << (vio.SegmentId() + 1) << ", edge_aligned=" << edge_aligned_frames
             << ", edge_mean_chi2="
             << (edge_chi2_frames > 0 ? sum_edge_chi2 / static_cast<double>(edge_chi2_frames) : 0.0)
@@ -659,4 +662,7 @@ int main(int argc, char** argv) {
             << ", frame_p50_ms=" << Percentile(frame_ms_samples, 0.50)
             << ", frame_p99_ms=" << Percentile(frame_ms_samples, 0.99) << "\n";
   return 0;
+} catch (const std::exception& e) {
+  std::cerr << "euroc_runner failed: " << e.what() << "\n";
+  return 1;
 }

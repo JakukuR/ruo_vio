@@ -62,6 +62,7 @@ class StereoInertialVio {
   [[nodiscard]] double MeanRecoveryTimeS() const;
   [[nodiscard]] size_t RelocEntryCount() const;
   [[nodiscard]] size_t RelocSuccessCount() const;
+  [[nodiscard]] size_t InertialRestartCount() const;
   [[nodiscard]] bool IsLatestSegmentMerged() const {
     return loop_manager_ ? loop_manager_->IsLatestSegmentMerged() : true;
   }
@@ -113,11 +114,17 @@ class StereoInertialVio {
   mutable std::mutex mutex_;
   mutable std::mutex imu_mutex_;
   std::deque<ImuSample> imu_queue_;
+  std::optional<OdometryPrediction> PredictAt(std::optional<TimestampNs> target) const;
+  // Reuse only complete IMU steps for the same visual anchor, never interpolated requests.
+  mutable std::optional<OdometryPrediction> propagation_cache_;
+  mutable TimestampNs propagation_anchor_ns_ = 0;
   std::optional<TimestampNs> initializer_last_imu_ns_;
   std::deque<WheelSample> wheel_queue_;
   TimestampNs last_stereo_ns_ = 0;
   TimestampNs last_loop_query_ns_ = 0;
   double last_mean_intensity_ = -1.0;
+  bool pending_edge_template_ = false;
+  std::vector<Vec2d> edge_exclusions_;
   FrameId last_kf_edge_frame_id_ = 0;
   std::vector<Vec3d> last_kf_edge_points_3d_;
   std::unordered_map<FrameId, TimestampNs> kf_timestamps_;
@@ -135,10 +142,14 @@ class StereoInertialVio {
   size_t recovery_count_ = 0;
   size_t reloc_entry_count_ = 0;
   size_t reloc_success_count_ = 0;
+  size_t inertial_restart_count_ = 0;
+  bool outage_imu_continuous_ = false;
+  LoopKeyframeFeatures restart_reference_;
   double total_recovery_time_s_ = 0.0;
   // F6: Effective fixed camera-IMU offset (t_kalibr + absorbed persistent delta_td).
   double runtime_cam_imu_time_offset_s_ = 0.0;
   // F4: Cached last valid keyframe stereo pair for zero-overhead-until-RELOC ORB+PnP recovery.
+  LoopKeyframeFeatures last_direct_features_;
   cv::Mat last_valid_kf_left_;
   cv::Mat last_valid_kf_right_;
   SE3d last_valid_kf_pose_;

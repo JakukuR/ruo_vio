@@ -29,7 +29,12 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
     options.SetIntraOpNumThreads(std::max(1, config.intra_op_threads));
     options.SetInterOpNumThreads(1);
     session_ = Ort::Session(env_, config.model_path.c_str(), options);
+    Ort::AllocatorWithDefaultOptions allocator;
+    for (size_t i = 0; i < session_.GetOutputCount(); ++i)
+      has_global_ |= std::string(session_.GetOutputNameAllocated(i, allocator).get()) == outputs_[2];
   }
+
+  bool HasGlobalHead() const override { return has_global_; }
 
   bool HasPublishedSignature() const {
     Ort::AllocatorWithDefaultOptions allocator;
@@ -39,7 +44,7 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
     std::vector<std::string> names;
     for (size_t i = 0; i < session_.GetOutputCount(); ++i)
       names.emplace_back(session_.GetOutputNameAllocated(i, allocator).get());
-    return std::all_of(outputs_.begin(), outputs_.end(), [&](const char* name) {
+    return std::all_of(outputs_.begin(), outputs_.begin() + 2, [&](const char* name) {
       return std::find(names.begin(), names.end(), name) != names.end();
     });
   }
@@ -56,6 +61,7 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
     resized.convertTo(input, CV_32F);
     const std::array<int64_t, 4> shape{1, height_, width_, 1};
     const char* name = "image:0";
+    compute_global = compute_global && has_global_;
     const size_t num_outputs = compute_global ? outputs_.size() : 2;
     try {
       auto tensor = Ort::Value::CreateTensor<float>(memory_, input.ptr<float>(), input.total(),
@@ -85,9 +91,9 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
       }
       const int cells = gw * gh;
       raw.local_desc_map.resize(cells * raw.local_dim);
-      for (int cell = 0; cell < cells; ++cell)
-        for (int c = 0; c < raw.local_dim; ++c)
-          raw.local_desc_map[c * cells + cell] = local[cell * raw.local_dim + c];
+      cv::Mat src(cells, raw.local_dim, CV_32F, const_cast<float*>(local));
+      cv::Mat dst(raw.local_dim, cells, CV_32F, raw.local_desc_map.data());
+      cv::transpose(src, dst);
       *out = std::move(raw);
       return true;
     } catch (const Ort::Exception&) {
@@ -96,6 +102,7 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
   }
 
  private:
+  bool has_global_ = false;
   int width_, height_;
   Ort::Env env_;
   Ort::Session session_;

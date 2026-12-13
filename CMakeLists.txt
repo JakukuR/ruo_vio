@@ -32,6 +32,7 @@ add_library(r680_vio_core STATIC
   src/imu/preintegrator.cpp
   src/frontend/optical_flow.cpp
   src/frontend/hfnet_frontend.cpp
+  src/frontend/hf_direct.cpp
   src/frontend/local_feature_matcher.cpp
   src/frontend/edge_aligner.cpp
   src/backend/initializer.cpp

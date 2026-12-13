@@ -51,6 +51,7 @@ enum class FrontendMode : uint8_t {
   kKlt = 0,     // Mean-normalized pyramidal IC-KLT primary frontend (default)
   kHfNet = 1,   // Per-frame HF-Net primary frontend (grid NMS + gyro-window matching)
   kHybrid = 2,  // Periodic/quality-triggered HF-Net re-detection + intermediate KLT tracking (F10)
+  kHfDirect = 3,  // HF-Net associations and direct patch matching, including stereo.
 };
 
 enum class HfNetStereoMode : uint8_t {
@@ -61,6 +62,7 @@ enum class HfNetStereoMode : uint8_t {
 struct OpticalFlowConfig {
   FrontendMode mode = FrontendMode::kKlt;
   HfNetStereoMode hfnet_stereo_mode = HfNetStereoMode::kLeftHfNetRightKlt;
+  int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.
   bool hfnet_subpixel_refine = true;
   double hfnet_search_radius_px = 36.0;
   float hfnet_ratio_thresh = 0.82F;
@@ -127,6 +129,7 @@ struct BackendConfig {
   double wheel_vel_sigma_mps = 0.08;
   double wheel_max_innovation_mps = 0.35;
   double init_stationary_s = 0.5;
+  double init_max_gyro_mean_radps = 0.12;
   int init_min_imu_samples = 40;
   // Short-term local map reprojection (micro-loop against recently marginalized landmarks).
   bool enable_local_map_reproj = true;
@@ -150,6 +153,8 @@ struct SafetyGuardConfig {
   int degraded_max_frames = 15;
   int degraded_recovery_frames = 2;
   double reloc_timeout_s = 2.0;
+  // Opt-in continuation on an IMU anchor after independent stereo motion verification.
+  double direct_restart_horizon_s = 0.;
 };
 
 enum class EdgeAlignerMode : uint8_t {
@@ -186,6 +191,7 @@ struct EdgeAlignerConfig {
 
 struct LoopClosureSystemConfig {
   bool enabled = false;
+  size_t max_database_frames = 0;
   double min_query_interval_s = 0.45;  // ~2 Hz place recognition cadence
   int min_frame_gap = 40;              // Minimum keyframe ID separation before matching
   float min_global_similarity = 0.40F;

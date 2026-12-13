@@ -178,6 +178,14 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
 
 void HfNetLoopDetector::AddKeyframe(LoopKeyframeFeatures kf) {
   database_.push_back(std::move(kf));
+  if (config_.max_database_frames && database_.size() > config_.max_database_frames)
+    database_.pop_front();
+}
+
+const LoopKeyframeFeatures* HfNetLoopDetector::Find(FrameId id) const {
+  auto it = std::find_if(database_.rbegin(), database_.rend(),
+                         [id](const auto& frame) { return frame.frame_id == id; });
+  return it == database_.rend() ? nullptr : &*it;
 }
 
 std::vector<std::pair<int, int>> HfNetLoopDetector::MatchLocalDescriptors(

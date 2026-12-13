@@ -3415,7 +3415,8 @@ std::optional<SE3d> SlidingWindowSmoother::TryRelocalizeLocal(const OpticalFlowR
 
 VioEstimate SlidingWindowSmoother::ReanchorRelocalizedPose(TimestampNs timestamp_ns,
                                                            const SE3d& t_w_b,
-                                                           const OpticalFlowResult& flow) {
+                                                           const OpticalFlowResult& flow,
+                                                           const Vec3d& velocity_w) {
   const ImuBias prev_bias = window_.empty() ? ImuBias{} : window_.back().bias;
   const FrameId next_id = next_frame_id_;
   window_.clear();
@@ -3434,7 +3435,7 @@ VioEstimate SlidingWindowSmoother::ReanchorRelocalizedPose(TimestampNs timestamp
   kf.exposure_ns = kf.timestamp_ns = timestamp_ns;
   kf.velocity_reference_ns = flow.velocity_reference_ns;
   kf.t_w_b = t_w_b;
-  kf.velocity_w.setZero();
+  kf.velocity_w = velocity_w;
   kf.bias = prev_bias;
   kf.is_stationary = false;
   for (const auto& f : flow.features) {
@@ -3449,6 +3450,7 @@ VioEstimate SlidingWindowSmoother::ReanchorRelocalizedPose(TimestampNs timestamp
   est.timestamp_ns = timestamp_ns;
   est.frame_id = window_.back().id;
   est.t_w_b = t_w_b;
+  est.velocity_w = velocity_w;
   est.bias = prev_bias;
   est.tracked_features = static_cast<int>(flow.features.size());
   est.stereo_features = flow.num_stereo_matches;

@@ -1,4 +1,5 @@
 #include "r680_vio/vio_system.hpp"
+#include "r680_vio/frontend/hf_direct.hpp"
 
 #include <fmt/format.h>
 #include <algorithm>
@@ -16,7 +17,8 @@ namespace r680_vio {
 namespace {
 std::shared_ptr<INeuralFeatureBackend> MakeBackend(const VioConfig& config) {
   const auto& loop = config.loop_closure;
-  const bool need_neural = (config.frontend.mode == FrontendMode::kHfNet) ||
+  const bool need_neural = config.frontend.mode == FrontendMode::kHfDirect ||
+                           (config.frontend.mode == FrontendMode::kHfNet) ||
                            (config.frontend.mode == FrontendMode::kHybrid) ||
                            config.frontend.enable_hybrid_frontend || loop.enabled;
   if (!need_neural || loop.onnx_model_path.empty())
@@ -29,13 +31,18 @@ std::shared_ptr<INeuralFeatureBackend> MakeBackend(const VioConfig& config) {
   onnx.intra_op_threads =
       (config.frontend.hfnet_intra_threads > 0) ? config.frontend.hfnet_intra_threads : auto_threads;
   auto backend = LoadHfNetBackend(onnx);
-  if (!backend && config.frontend.mode != FrontendMode::kHfNet)
+  if (backend && loop.enabled && !backend->HasGlobalHead())
+    throw std::runtime_error("Loop closure needs HF-Net with a global descriptor head");
+  if (!backend && config.frontend.mode != FrontendMode::kHfDirect &&
+      config.frontend.mode != FrontendMode::kHfNet)
     fmt::print(stderr, "Cannot run HF-Net model '{}'; using CLAHE+ORB.\n", onnx.model_path);
   return backend;
 }
 
 std::unique_ptr<IFeatureFrontend> MakeFrontend(const VioConfig& config) {
   auto backend = MakeBackend(config);
+  if (config.frontend.mode == FrontendMode::kHfDirect)
+    return MakeHfDirect(config, std::move(backend));
   if (config.frontend.mode == FrontendMode::kHfNet) {
     if (!backend) {
       throw std::runtime_error(
@@ -102,6 +109,7 @@ StereoInertialVio::StereoInertialVio(const VioConfig& config)
       loop_extractor_ = std::make_unique<CpuOrbFeatureExtractor>(lf_cfg);
 
       HfNetPostProcConfig hf_cfg;
+      hf_cfg.max_database_frames = config_.loop_closure.max_database_frames;
       hf_cfg.min_frame_gap = config_.loop_closure.min_frame_gap;
       hf_cfg.min_global_similarity = config_.loop_closure.min_global_similarity;
       hf_cfg.min_local_matches = config_.loop_closure.min_local_matches;
@@ -130,11 +138,21 @@ void StereoInertialVio::Reset() {
   smoother_->Reset();
   safety_guard_->Reset();
   imu_queue_.clear();
+  propagation_cache_.reset();
   wheel_queue_.clear();
   last_stereo_ns_ = 0;
+  last_direct_features_ = {};
+  last_valid_kf_left_.release();
+  last_valid_kf_right_.release();
+  last_valid_kf_reloc_ready_ = false;
+  last_valid_kf_ts_ns_ = 0;
+  last_valid_kf_orb_desc_.release();
+  last_valid_kf_orb_pts_w_.clear();
   last_loop_query_ns_ = 0;
   last_mean_intensity_ = -1.0;
   last_kf_edge_frame_id_ = 0;
+  pending_edge_template_ = false;
+  edge_exclusions_.clear();
   last_kf_edge_points_3d_.clear();
   local_map_.clear();
   local_map_order_.clear();
@@ -151,6 +169,9 @@ void StereoInertialVio::Reset() {
   recovery_count_ = 0;
   reloc_entry_count_ = 0;
   reloc_success_count_ = 0;
+  inertial_restart_count_ = 0;
+  restart_reference_ = {};
+  outage_imu_continuous_ = false;
   total_recovery_time_s_ = 0.0;
   runtime_cam_imu_time_offset_s_ = config_.rig.cam_imu_time_offset_s;
 }
@@ -172,19 +193,37 @@ void StereoInertialVio::PushImu(const ImuSample& sample) {
 }
 
 std::optional<OdometryPrediction> StereoInertialVio::PredictOdometry(TimestampNs target) const {
-  VioEstimate anchor;
+  return PredictAt(target);
+}
+
+std::optional<OdometryPrediction> StereoInertialVio::PredictLatestOdometry() const {
+  return PredictAt(std::nullopt);
+}
+
+std::optional<OdometryPrediction> StereoInertialVio::PredictAt(
+    std::optional<TimestampNs> requested) const {
+  OdometryPrediction state;
+  ImuBias bias;
+  TimestampNs anchor_ns, target;
   std::vector<ImuSample> samples;
   {
-    std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-    anchor = latest_estimate_;
-    if (!config_.backend.use_imu || !anchor.valid_output || target < anchor.timestamp_ns)
+    std::lock_guard<std::mutex> lock(imu_mutex_);
+    const auto& anchor = latest_estimate_;
+    if (!config_.backend.use_imu || !anchor.valid_output || imu_queue_.empty())
       return std::nullopt;
-    if (target == anchor.timestamp_ns) {
-      return OdometryPrediction{target, anchor.t_w_b, anchor.t_map_odom, anchor.velocity_w,
-                                anchor.loop_closures};
-    }
+    target = requested.value_or(imu_queue_.back().timestamp_ns);
+    anchor_ns = anchor.timestamp_ns;
+    if (target < anchor_ns || target - anchor_ns > 1'500'000'000LL)
+      return std::nullopt;
+    state = {anchor_ns, anchor.t_w_b, anchor.t_map_odom, anchor.velocity_w, anchor.loop_closures};
+    bias = anchor.bias;
+    if (!requested && propagation_cache_ && propagation_anchor_ns_ == anchor_ns &&
+        propagation_cache_->timestamp_ns <= target)
+      state = *propagation_cache_;
+    if (target == state.timestamp_ns)
+      return state;
     const auto first = std::upper_bound(
-        imu_queue_.begin(), imu_queue_.end(), anchor.timestamp_ns,
+        imu_queue_.begin(), imu_queue_.end(), state.timestamp_ns,
         [](TimestampNs t, const ImuSample& sample) { return t < sample.timestamp_ns; });
     const auto last = std::lower_bound(
         first, imu_queue_.end(), target,
@@ -193,11 +232,15 @@ std::optional<OdometryPrediction> StereoInertialVio::PredictOdometry(TimestampNs
       return std::nullopt;
     samples.assign(std::prev(first), std::next(last));
   }
-  ImuPreintegrator preint(config_.imu, anchor.bias);
+  ImuPreintegrator preint(config_.imu, bias);
+  // Bound gaps in the underlying raw stream, even for an interpolated target.
+  const double max_gap = std::clamp(4.0 / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
   for (size_t i = 1; i < samples.size(); ++i) {
     const auto& a = samples[i - 1];
     const auto& b = samples[i];
-    const auto start = std::max(anchor.timestamp_ns, a.timestamp_ns);
+    if (NsToSec(b.timestamp_ns - a.timestamp_ns) > max_gap)
+      return std::nullopt;
+    const auto start = std::max(state.timestamp_ns, a.timestamp_ns);
     const auto stop = std::min(target, b.timestamp_ns);
     const double span = static_cast<double>(b.timestamp_ns - a.timestamp_ns);
     const double f = (start - a.timestamp_ns) / span, g = (stop - a.timestamp_ns) / span;
@@ -205,70 +248,17 @@ std::optional<OdometryPrediction> StereoInertialVio::PredictOdometry(TimestampNs
     preint.Integrate(a.gyro_radps + f * dw, a.accel_mps2 + f * da, a.gyro_radps + g * dw,
                      a.accel_mps2 + g * da, NsToSec(stop - start));
   }
-  OdometryPrediction output;
+  OdometryPrediction output = state;
   output.timestamp_ns = target;
-  output.t_map_odom = anchor.t_map_odom;
-  output.loop_closures = anchor.loop_closures;
-  preint.PredictState(anchor.t_w_b, anchor.velocity_w, anchor.bias, Vec3d(0, 0, -kGravityMagnitude),
+  preint.PredictState(state.t_w_b, state.velocity_w, bias, Vec3d(0, 0, -kGravityMagnitude),
                       &output.t_w_b, &output.velocity_w);
-  return output;
-}
-
-std::optional<OdometryPrediction> StereoInertialVio::PredictLatestOdometry() const {
-  VioEstimate anchor;
-  std::vector<ImuSample> samples;
-  TimestampNs target = 0;
-  {
-    std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-    anchor = latest_estimate_;
-    if (!config_.backend.use_imu || !anchor.valid_output || imu_queue_.empty()) {
-      return std::nullopt;
+  if (!requested) {
+    std::lock_guard<std::mutex> lock(imu_mutex_);
+    if (latest_estimate_.valid_output && latest_estimate_.timestamp_ns == anchor_ns) {
+      propagation_anchor_ns_ = anchor_ns;
+      propagation_cache_ = output;
     }
-    target = imu_queue_.back().timestamp_ns;
-    if (target <= anchor.timestamp_ns) {
-      return OdometryPrediction{anchor.timestamp_ns, anchor.t_w_b, anchor.t_map_odom,
-                                anchor.velocity_w, anchor.loop_closures};
-    }
-    // Cap open-loop IMU forward propagation horizon to 1.5 s to avoid runaway if vision stalls.
-    if (target - anchor.timestamp_ns > 1'500'000'000LL) {
-      return std::nullopt;
-    }
-    const auto first = std::upper_bound(
-        imu_queue_.begin(), imu_queue_.end(), anchor.timestamp_ns,
-        [](TimestampNs t, const ImuSample& sample) { return t < sample.timestamp_ns; });
-    if (first == imu_queue_.end()) {
-      return OdometryPrediction{anchor.timestamp_ns, anchor.t_w_b, anchor.t_map_odom,
-                                anchor.velocity_w, anchor.loop_closures};
-    }
-    const auto start_it = (first == imu_queue_.begin()) ? first : std::prev(first);
-    samples.assign(start_it, imu_queue_.end());
   }
-
-  ImuPreintegrator preint(config_.imu, anchor.bias);
-  TimestampNs t_cursor = anchor.timestamp_ns;
-  Vec3d prev_g = samples.front().gyro_radps;
-  Vec3d prev_a = samples.front().accel_mps2;
-  for (size_t i = 0; i < samples.size(); ++i) {
-    const auto& s = samples[i];
-    if (s.timestamp_ns <= t_cursor) {
-      prev_g = s.gyro_radps;
-      prev_a = s.accel_mps2;
-      continue;
-    }
-    const double dt = NsToSec(s.timestamp_ns - t_cursor);
-    if (dt > 0.0 && dt < 0.2) {
-      preint.Integrate(prev_g, prev_a, s.gyro_radps, s.accel_mps2, dt);
-    }
-    t_cursor = s.timestamp_ns;
-    prev_g = s.gyro_radps;
-    prev_a = s.accel_mps2;
-  }
-  OdometryPrediction output;
-  output.timestamp_ns = target;
-  output.t_map_odom = anchor.t_map_odom;
-  output.loop_closures = anchor.loop_closures;
-  preint.PredictState(anchor.t_w_b, anchor.velocity_w, anchor.bias, Vec3d(0, 0, -kGravityMagnitude),
-                      &output.t_w_b, &output.velocity_w);
   return output;
 }
 
@@ -507,6 +497,13 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
         static_cast<TimestampNs>(std::llround(exp_frac_delta * frame.exposure_time_s * kSecToNs));
   }
 
+  if (last_stereo_ns_ > 0 && frame.timestamp_ns <= last_stereo_ns_) {
+    VioEstimate invalid;
+    invalid.timestamp_ns = frame.timestamp_ns;
+    invalid.valid_output = false;
+    return invalid;
+  }
+
   // F5: Pre-extract IMU interval for gyro-compensated frontend prediction both before and after
   // initialization (using gyro_bias = 0 prior to init, estimated bias after init).
   std::vector<ImuSample> imu_interval;
@@ -531,6 +528,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
         tc = s.timestamp_ns;
         prev_g = curr_g;
       }
+      r_b_prev_curr = r_b_prev_curr * SO3d::exp(prev_g * NsToSec(frame.timestamp_ns - tc));
       // R_{c_curr, c_prev} = R_{bc}^T * R_{b_prev, b_curr}^T * R_{bc}
       const SO3d& r_bc = config_.rig.t_b_c0.so3();
       r_c_curr_prev = r_bc.inverse() * r_b_prev_curr.inverse() * r_bc;
@@ -538,21 +536,36 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
           frame.timestamp_ns > last_stereo_ns_) {
         // KLT displacement measures the interval mean. Shift its rotational
         // component to the exposure endpoint using the high-rate gyroscope.
-        const SO3d rotation = r_b_prev_curr * SO3d::exp(prev_g * NsToSec(frame.timestamp_ns - tc));
+        const SO3d& rotation = r_b_prev_curr;
         const double dt = NsToSec(frame.timestamp_ns - last_stereo_ns_);
         endpoint_gyro_delta_c0 = r_bc.inverse() * (prev_g - rotation.log() / dt);
       }
     }
   }
 
+  if (config_.frontend.mode == FrontendMode::kHfDirect) {
+    std::optional<Vec3d> prediction;
+    if (config_.backend.use_imu && latest_estimate_.valid_output && !imu_interval.empty()) {
+      const double dt = NsToSec(frame.timestamp_ns - last_stereo_ns_);
+      const auto& bc = config_.rig.t_b_c0;
+      const auto& wb = latest_estimate_.t_w_b;
+      // Constant velocity over this short interval plus the exact camera lever arm.
+      const Vec3d displacement = wb.so3().inverse() * latest_estimate_.velocity_w * dt;
+      prediction = r_c_curr_prev * (bc.so3().inverse() * (bc.translation() - displacement)) -
+                   bc.so3().inverse() * bc.translation();
+    }
+    frontend_->SetTranslationPrediction(prediction);
+  }
   const OpticalFlowResult flow = frontend_->ProcessFrame(
       frame, r_c_curr_prev, nullptr, endpoint_gyro_delta_c0 ? &*endpoint_gyro_delta_c0 : nullptr);
   const double mean_intensity = frame.left_gray.empty() ? 0.0 : cv::mean(frame.left_gray)[0];
   const SE3d t_c1_c0 = config_.rig.t_b_c1.inverse() * config_.rig.t_b_c0;
-  // F2: Every valid keyframe runs HF-Net when available (100% NetVLAD coverage, shared between
-  // recovery and loop closure).
+  // Direct tracking reuses local descriptors between refreshes. Submit only
+  // odometry on frames without a fresh global descriptor.
   auto process_keyframe_features = [&](const VioEstimate& estimate) {
     ++valid_keyframe_count_;
+    if (config_.frontend.mode == FrontendMode::kHfDirect)
+      last_direct_features_ = frontend_->NeuralStereoFeatures(estimate.frame_id, estimate.timestamp_ns);
     if (!frame.left_gray.empty() && !frame.right_gray.empty()) {
       last_valid_kf_left_ = frame.left_gray.clone();
       last_valid_kf_right_ = frame.right_gray.clone();
@@ -566,7 +579,9 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     LoopKeyframeFeatures neural_feats;
     bool has_neural = false;
     if (frontend_->HasNeuralBackend()) {
-      neural_feats = frontend_->NeuralStereoFeatures(estimate.frame_id, estimate.timestamp_ns);
+      neural_feats = config_.frontend.mode == FrontendMode::kHfDirect
+                         ? last_direct_features_
+                         : frontend_->NeuralStereoFeatures(estimate.frame_id, estimate.timestamp_ns);
       if (neural_feats.global_descriptor.size() > 0) {
         ++netvlad_keyframe_count_;
         has_neural = true;
@@ -613,7 +628,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       init = initializer_->TryMotionInitialize(config_.rig, config_.imu);
     }
     std::vector<Vec3d> init_edges;
-    if (config_.edge_aligner.mode != EdgeAlignerMode::kOff) {
+    if (init.initialized && config_.edge_aligner.mode != EdgeAlignerMode::kOff) {
       std::vector<Vec2d> excl_pts;
       excl_pts.reserve(flow.features.size());
       for (const auto& f : flow.features) {
@@ -681,32 +696,26 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     return initial;
   }
 
+  // A timestamp gap anywhere in the outage disqualifies inertial continuation.
+  auto contiguous_imu = [&]() {
+    if (!config_.backend.use_imu || imu_interval.empty())
+      return false;
+    const double limit = std::clamp(4. / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
+    TimestampNs prev = last_stereo_ns_;
+    for (const auto& sample : imu_interval) {
+      if (NsToSec(sample.timestamp_ns - prev) > limit)
+        return false;
+      prev = sample.timestamp_ns;
+    }
+    return NsToSec(frame.timestamp_ns - prev) <= limit;
+  };
+
   // F4: RELOC state — attempt PnP relocalization against local landmarks, keyframe map, or last
   // valid keyframe ORB+stereo map, guarded by IMU gravity-direction & displacement consistency.
   if (tracking_state_ == TrackingState::kReloc) {
-    // Propagate IMU forward to get an up-to-date gravity/pose reference for relocalization checks.
-    SE3d imu_pred_pose = smoother_->LatestPose();
-    if (config_.backend.use_imu && !imu_interval.empty()) {
-      ImuPreintegrator pre_reloc(config_.imu, latest_estimate_.bias);
-      TimestampNs tc = last_stereo_ns_;
-      Vec3d pg = imu_interval.front().gyro_radps;
-      Vec3d pa = imu_interval.front().accel_mps2;
-      for (const auto& s : imu_interval) {
-        if (s.timestamp_ns <= tc) {
-          pg = s.gyro_radps;
-          pa = s.accel_mps2;
-          continue;
-        }
-        pre_reloc.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc));
-        tc = s.timestamp_ns;
-        pg = s.gyro_radps;
-        pa = s.accel_mps2;
-      }
-      Vec3d pred_vel;
-      pre_reloc.PredictState(smoother_->LatestPose(), latest_estimate_.velocity_w,
-                             latest_estimate_.bias, Vec3d(0.0, 0.0, -kGravityMagnitude),
-                             &imu_pred_pose, &pred_vel);
-    }
+    // Propagate from the last accepted state through the entire visual outage.
+    VioEstimate propagated = smoother_->RollbackAndPropagateImu(frame.timestamp_ns, imu_interval);
+    const SE3d& imu_pred_pose = propagated.t_w_b;
 
     auto passes_gravity_check = [&](const SE3d& cand_pose) {
       if (!config_.backend.use_imu) {
@@ -722,6 +731,25 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     if (reloc_pose.has_value() && !passes_gravity_check(*reloc_pose)) {
       reloc_pose.reset();
     }
+    // Local descriptors and calibrated stereo depth are sufficient for short
+    // outages. No global retrieval head is needed to verify the last keyframe.
+    if (!reloc_pose && !last_direct_features_.keypoints_px.empty()) {
+      const auto query = frontend_->NeuralStereoFeatures(0, frame.timestamp_ns);
+      LoopMatchCandidate match;
+      match.local_matches = HfNetLoopDetector({}).MatchLocalDescriptors(
+          query.local_descriptors, last_direct_features_.local_descriptors);
+      if (match.local_matches.size() >= 18) {
+        LoopGeometryVerifier verifier({}, config_.rig.left, config_.rig.t_b_c0);
+        const auto verified = verifier.Verify(query, last_direct_features_, match);
+        if (verified.valid) {
+          const SE3d pose = last_valid_kf_pose_ * verified.t_b_from_to;
+          const double elapsed = NsToSec(frame.timestamp_ns - last_valid_kf_ts_ns_);
+          if (passes_gravity_check(pose) &&
+              (pose.translation() - imu_pred_pose.translation()).norm() < 1.5 * (1. + elapsed))
+            reloc_pose = pose;
+        }
+      }
+    }
     if (!reloc_pose.has_value() && loop_manager_ && frontend_->HasNeuralBackend()) {
       const auto qfeats = frontend_->NeuralStereoFeatures(0, frame.timestamp_ns);
       reloc_pose = loop_manager_->TryRelocalize(qfeats);
@@ -732,8 +760,45 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     if (!reloc_pose.has_value()) {
       reloc_pose = TryRelocalizeFromLastKeyframe(frame.left_gray, imu_pred_pose, frame.timestamp_ns);
     }
+    // If overlap with the old scene has vanished, verify *relative* motion
+    // between two new stereo frames. This can preserve short-term odometry,
+    // but cannot correct accumulated IMU drift or count as map relocalization.
+    bool inertial_restart = false;
+    outage_imu_continuous_ &= contiguous_imu();
+    if (!reloc_pose && config_.frontend.mode == FrontendMode::kHfDirect &&
+        outage_imu_continuous_ && config_.guard.direct_restart_horizon_s > 0 &&
+        NsToSec(frame.timestamp_ns - degraded_start_ns_) <= config_.guard.direct_restart_horizon_s &&
+        flow.num_stereo_matches >= 24 && propagated.velocity_w.allFinite()) {
+      auto current = frontend_->NeuralStereoFeatures(0, frame.timestamp_ns);
+      if (restart_reference_.timestamp_ns == last_stereo_ns_ &&
+          NsToSec(frame.timestamp_ns - last_stereo_ns_) <= .1) {
+        LoopMatchCandidate pairs;
+        const auto& ids = restart_reference_.feature_ids;
+        for (size_t i = 0; i < current.feature_ids.size(); ++i) {
+          const auto it = std::find(ids.begin(), ids.end(), current.feature_ids[i]);
+          if (it != ids.end() && current.has_3d[i])
+            pairs.local_matches.emplace_back(i, it - ids.begin());
+        }
+        LoopGeometryConfig limits;
+        limits.min_pnp_inliers = 24;
+        limits.min_inlier_ratio = .7;
+        LoopGeometryVerifier verifier(limits, config_.rig.left, config_.rig.t_b_c0);
+        const auto fit = verifier.Verify(current, restart_reference_, pairs);
+        if (fit.valid) {
+          const SE3d delta = (latest_estimate_.t_w_b * fit.t_b_from_to).inverse() * imu_pred_pose;
+          if (delta.so3().log().norm() < .035 && delta.translation().norm() < .06) {
+            reloc_pose = imu_pred_pose;
+            inertial_restart = true;
+          }
+        }
+      }
+      restart_reference_ = std::move(current);
+    } else {
+      restart_reference_ = {};
+    }
     if (reloc_pose.has_value()) {
-      VioEstimate rec = smoother_->ReanchorRelocalizedPose(frame.timestamp_ns, *reloc_pose, flow);
+      VioEstimate rec = smoother_->ReanchorRelocalizedPose(frame.timestamp_ns, *reloc_pose, flow,
+                                                          propagated.velocity_w);
       rec.frontend_ms = flow.tracking_time_ms;
       CopyFlowTelemetry(flow, &rec);
       rec.segment_id = segment_id_;
@@ -742,7 +807,18 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       rec.status = check.status;
       rec.valid_output = check.passed;
       if (check.passed) {
-        ++reloc_success_count_;
+        if (inertial_restart)
+          ++inertial_restart_count_;
+        else
+          ++reloc_success_count_;
+        restart_reference_ = {};
+        pending_edge_template_ = false;
+        last_kf_edge_points_3d_.clear();
+        last_kf_edge_frame_id_ = 0;
+        if (loop_manager_) {
+          rec.t_map_odom = loop_manager_->MapFromOdom();
+          rec.loop_closures = static_cast<int>(loop_manager_->LoopCount());
+        }
         if (degraded_start_ns_ > 0 && frame.timestamp_ns >= degraded_start_ns_) {
           ++recovery_count_;
           total_recovery_time_s_ += NsToSec(frame.timestamp_ns - degraded_start_ns_);
@@ -769,6 +845,8 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       safety_guard_->Reset();
       last_kf_edge_points_3d_.clear();
       last_kf_edge_frame_id_ = 0;
+      pending_edge_template_ = false;
+      last_direct_features_ = {};
       last_valid_kf_left_.release();
       last_valid_kf_right_.release();
       last_valid_kf_orb_desc_.release();
@@ -801,7 +879,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       last_mean_intensity_ = mean_intensity;
       return reinit;
     }
-    VioEstimate reloc_wait = smoother_->RollbackAndPropagateImu(frame.timestamp_ns, imu_interval);
+    VioEstimate reloc_wait = propagated;
     reloc_wait.tracked_features = static_cast<int>(flow.features.size());
     reloc_wait.stereo_features = flow.num_stereo_matches;
     reloc_wait.frontend_ms = flow.tracking_time_ms;
@@ -811,10 +889,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     reloc_wait.valid_output = false;
     {
       std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-      latest_estimate_.timestamp_ns = reloc_wait.timestamp_ns;
-      latest_estimate_.status = reloc_wait.status;
-      latest_estimate_.tracking_state = TrackingState::kReloc;
-      latest_estimate_.valid_output = false;
+      latest_estimate_ = reloc_wait;
     }
     last_stereo_ns_ = frame.timestamp_ns;
     last_mean_intensity_ = mean_intensity;
@@ -838,7 +913,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
   // weak point Fisher information minimum eigenvalue).
   const bool point_info_weak =
       smoother_->LatestPointInfoMinEigenvalue() < config_.edge_aligner.min_point_info_eig;
-  const bool klt_dropped =
+  const bool tracks_dropped =
       surviving_tracks < config_.edge_aligner.klt_low_track_threshold || point_info_weak;
   const bool visually_static = smoother_->IsStationary() && surviving_tracks >= 20 &&
                                flow.median_flow_px >= 0.0 && flow.median_flow_px < 0.65;
@@ -846,11 +921,19 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       !visually_static &&
       (config_.edge_aligner.mode == EdgeAlignerMode::kAlwaysOn ||
        (config_.edge_aligner.mode == EdgeAlignerMode::kAdaptiveFallback &&
-        (klt_dropped || (illum_delta_ratio > config_.edge_aligner.illum_jump_ratio &&
+        (tracks_dropped || (illum_delta_ratio > config_.edge_aligner.illum_jump_ratio &&
                          surviving_tracks < config_.edge_aligner.klt_low_track_threshold * 2))));
 
   std::optional<EdgePoseFactor> edge_factor;
   double edge_ms = 0.0;
+  // The recovery cache already owns both keyframe images. Compute its stereo
+  // edge template at most once, and only if a subsequent frame needs it.
+  if (run_edge_align && pending_edge_template_) {
+    pending_edge_template_ = false;
+    last_kf_edge_points_3d_ = edge_aligner_->ExtractStereoEdgePoints(
+        last_valid_kf_left_, last_valid_kf_right_, *cam_left_, *cam_right_, t_c1_c0,
+        config_.edge_aligner.max_stereo_edge_points, edge_exclusions_);
+  }
   const bool edge_kf_matches =
       last_kf_edge_frame_id_ != 0 && last_kf_edge_frame_id_ == smoother_->LastKeyframeId();
   if (run_edge_align && edge_kf_matches &&
@@ -889,7 +972,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     edge_ms = align_res.elapsed_ms;
     // Gate out noisy DT matches (e.g., severe motion blur or flash saturation) so DT never
     // degrades healthy IMU+KLT tracking.
-    const double max_accept_dt = klt_dropped ? 2.5 : 1.5;
+    const double max_accept_dt = tracks_dropped ? 2.5 : 1.5;
     if (align_res.converged && align_res.mean_dt_error_px < max_accept_dt) {
       const SE3d t_b_edge =
           config_.rig.t_b_c0 * align_res.t_target_ref.inverse() * config_.rig.t_b_c0.inverse();
@@ -1029,24 +1112,13 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       std::lock_guard<std::mutex> imu_lock(imu_mutex_);
       latest_estimate_ = candidate;
     }
-    // Refresh 3D stereo edge template whenever a new keyframe is accepted.
-    // Never retain stale edge points from an older keyframe if extraction fails.
     if (candidate.is_keyframe && config_.edge_aligner.mode != EdgeAlignerMode::kOff) {
-      std::vector<Vec2d> excl_pts;
-      excl_pts.reserve(flow.features.size());
-      for (const auto& f : flow.features) {
-        excl_pts.push_back(f.uv_left);
-      }
-      auto new_edges = edge_aligner_->ExtractStereoEdgePoints(
-          frame.left_gray, frame.right_gray, *cam_left_, *cam_right_, t_c1_c0,
-          config_.edge_aligner.max_stereo_edge_points, excl_pts);
-      if (static_cast<int>(new_edges.size()) >= config_.edge_aligner.min_inlier_points) {
-        last_kf_edge_points_3d_ = std::move(new_edges);
-        last_kf_edge_frame_id_ = smoother_->LastKeyframeId();
-      } else {
-        last_kf_edge_points_3d_.clear();
-        last_kf_edge_frame_id_ = 0;
-      }
+      last_kf_edge_points_3d_.clear();
+      last_kf_edge_frame_id_ = smoother_->LastKeyframeId();
+      edge_exclusions_.clear();
+      for (const auto& f : flow.features)
+        edge_exclusions_.push_back(f.uv_left);
+      pending_edge_template_ = last_valid_kf_ts_ns_ == frame.timestamp_ns;
     }
   } else {
     // F3 & F4: Roll back to pre-solve snapshot (NO marginalization, zero prior contamination),
@@ -1065,9 +1137,12 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     if (tracking_state_ != TrackingState::kDegraded) {
       tracking_state_ = TrackingState::kDegraded;
       degraded_start_ns_ = frame.timestamp_ns;
+      outage_imu_continuous_ = contiguous_imu();
+      restart_reference_ = {};
       degraded_frames_ = 1;
       consecutive_valid_in_degraded_ = 0;
     } else {
+      outage_imu_continuous_ &= contiguous_imu();
       ++degraded_frames_;
       consecutive_valid_in_degraded_ = 0;
     }
@@ -1082,10 +1157,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
     candidate = degraded;
 
     std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-    latest_estimate_.timestamp_ns = candidate.timestamp_ns;
-    latest_estimate_.status = check.status;
-    latest_estimate_.tracking_state = tracking_state_;
-    latest_estimate_.valid_output = false;
+    latest_estimate_ = candidate;
   }
 
   last_stereo_ns_ = frame.timestamp_ns;
@@ -1154,6 +1226,11 @@ double StereoInertialVio::MeanRecoveryTimeS() const {
 size_t StereoInertialVio::RelocEntryCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return reloc_entry_count_;
+}
+
+size_t StereoInertialVio::InertialRestartCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return inertial_restart_count_;
 }
 
 size_t StereoInertialVio::RelocSuccessCount() const {

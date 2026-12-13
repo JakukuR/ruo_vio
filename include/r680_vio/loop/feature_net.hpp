@@ -2,6 +2,7 @@
 
 #include <Eigen/Core>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <opencv2/core/mat.hpp>
 #include <vector>
@@ -66,6 +67,7 @@ struct LoopMatchCandidate {
 class INeuralFeatureBackend {
  public:
   virtual ~INeuralFeatureBackend() = default;
+  [[nodiscard]] virtual bool HasGlobalHead() const { return true; }
   [[nodiscard]] virtual bool Infer(const cv::Mat& gray_image, HfNetRawOutput* raw_out) = 0;
   [[nodiscard]] virtual bool InferWithOptions(const cv::Mat& gray_image, HfNetRawOutput* raw_out,
                                               bool /*compute_global*/) {
@@ -82,6 +84,7 @@ struct HfNetPostProcConfig {
   float min_global_similarity = 0.0F;
   int min_local_matches = 20;
   int min_frame_gap = 20;
+  size_t max_database_frames = 0;  // Zero preserves the full history.
 };
 
 // Pure C++ HF-Net post-processor & lightweight Top-K loop retriever.
@@ -96,6 +99,8 @@ class HfNetLoopDetector {
                                                  const HfNetRawOutput& raw) const;
 
   void AddKeyframe(LoopKeyframeFeatures kf);
+  // Pointer is valid until the next database modification.
+  [[nodiscard]] const LoopKeyframeFeatures* Find(FrameId id) const;
   void Reset() { database_.clear(); }
 
   // Queries Top-K global candidates and verifies via mutual NN + Lowe ratio test on local
@@ -111,7 +116,7 @@ class HfNetLoopDetector {
 
  private:
   HfNetPostProcConfig config_;
-  std::vector<LoopKeyframeFeatures> database_;
+  std::deque<LoopKeyframeFeatures> database_;
 };
 
 }  // namespace r680_vio

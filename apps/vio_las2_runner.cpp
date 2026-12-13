@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <opencv2/core.hpp>
 #include <string>
 #include <thread>
@@ -62,7 +63,7 @@ static_assert(sizeof(RawImuSample) == 56);
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   if (argc < 3) {
     std::fprintf(
         stderr,
@@ -220,15 +221,16 @@ int main(int argc, char** argv) {
     ++stereo_processed;
   };
 
+  const bool direct = config.frontend.mode == r680_vio::FrontendMode::kHfDirect;
   std::fprintf(stderr,
                "[vio_las2_runner] READY %dx%d threads=%d async_imu=%d model=%s lm=%d id=%d fej=%d "
-               "loop=%d host_klt=%d lmap=%d cyc=%.2f exp=%d\n",
+               "loop=%d hf_direct=%d host_klt=%d lmap=%d cyc=%.2f exp=%d\n",
                width, height, cv_threads, async_imu_odom ? 1 : 0, model_path.c_str(),
                config.backend.enable_lm ? 1 : 0, config.backend.inverse_depth ? 1 : 0,
                config.backend.fej ? 1 : 0, enable_loop ? 1 : 0,
-               config.frontend.enable_host_anchored_klt ? 1 : 0,
+               direct, !direct && config.frontend.enable_host_anchored_klt ? 1 : 0,
                config.backend.enable_local_map_reproj ? 1 : 0, config.frontend.stereo_cycle_max_px,
-               config.frontend.enable_exposure_comp_klt ? 1 : 0);
+               !direct && config.frontend.enable_exposure_comp_klt ? 1 : 0);
   std::fflush(stderr);
 
   if (!async_imu_odom) {
@@ -293,7 +295,12 @@ int main(int argc, char** argv) {
     });
 
     PacketHeader hdr{};
+    std::optional<int64_t> last_output;
     while (ReadExact(stdin, &hdr, sizeof(hdr))) {
+      // Bit 31 marks an IMU-only packet (no trailing images). A producer can
+      // transmit these immediately, independently of the camera cadence.
+      const bool imu_only = (hdr.num_imu & 0x80000000U) != 0;
+      hdr.num_imu &= 0x7fffffffU;
       if (hdr.num_imu > 10000U) {
         std::fprintf(stderr, "[vio_las2_runner] Invalid num_imu=%u\n", hdr.num_imu);
         break;
@@ -302,11 +309,6 @@ int main(int argc, char** argv) {
       if (hdr.num_imu > 0 && !ReadExact(stdin, imu_buf.data(), hdr.num_imu * sizeof(RawImuSample))) {
         break;
       }
-      if (!ReadExact(stdin, left_buf.data(), img_bytes) ||
-          !ReadExact(stdin, right_buf.data(), img_bytes)) {
-        break;
-      }
-
       // Fast-path 200 Hz IMU push + instant IMU-propagated odometry output!
       for (const auto& s : imu_buf) {
         r680_vio::ImuSample sample;
@@ -323,7 +325,9 @@ int main(int argc, char** argv) {
           if (origin_ready) origin_inv_copy = t_origin_inv;
         }
         if (origin_ready) {
-          if (const auto pred = vio.PredictLatestOdometry(); pred.has_value()) {
+          if (const auto pred = vio.PredictLatestOdometry();
+              pred && (!last_output || pred->timestamp_ns > *last_output)) {
+            last_output = pred->timestamp_ns;
             const r680_vio::SE3d t_odom_c0 = origin_inv_copy * (pred->t_w_b * config.rig.t_b_c0);
             const r680_vio::SE3d t_map_c0 = origin_inv_copy * (pred->MapPose() * config.rig.t_b_c0);
             const r680_vio::Vec3d v_w = origin_inv_copy.so3() * pred->velocity_w;
@@ -340,13 +344,16 @@ int main(int argc, char** argv) {
                 static_cast<long long>(pred->timestamp_ns), po.x(), po.y(), po.z(), qo.x(), qo.y(),
                 qo.z(), qo.w(), pm.x(), pm.y(), pm.z(), qm.x(), qm.y(), qm.z(), qm.w(), v_w.x(),
                 v_w.y(), v_w.z());
+            std::fflush(stdout);
             ++imu_odom_emitted;
           }
         }
       }
-      {
-        std::lock_guard<std::mutex> lock(out_mutex);
-        std::fflush(stdout);
+      if (imu_only)
+        continue;
+      if (!ReadExact(stdin, left_buf.data(), img_bytes) ||
+          !ReadExact(stdin, right_buf.data(), img_bytes)) {
+        break;
       }
 
       // Non-blocking handoff to background stereo VIO worker (drop-to-latest unless --no-drop).
@@ -405,4 +412,7 @@ int main(int argc, char** argv) {
         host_rej_sum, local_map_sum);
   }
   return 0;
+} catch (const std::exception& e) {
+  std::cerr << "vio_las2_runner failed: " << e.what() << "\n";
+  return 1;
 }

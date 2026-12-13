@@ -91,7 +91,7 @@ class BpuModel final : public INeuralFeatureBackend {
     Check(hbSysAllocCachedMem(&input_.sysMem[0],p.alignedByteSize), "input allocation");
     std::memset(input_.sysMem[0].virAddr,0,p.alignedByteSize);
     Check(hbDNNGetOutputCount(&count,net_), "output count");
-    if (count!=3) throw std::runtime_error("Expected three HF-Net outputs");
+    if (count!=2 && count!=3) throw std::runtime_error("Expected two or three HF-Net outputs");
     for (int i=0;i<count;++i) {
       const char* name=nullptr;
       Check(hbDNNGetOutputName(&name,net_,i), "output name");
@@ -104,9 +104,10 @@ class BpuModel final : public INeuralFeatureBackend {
       else throw std::runtime_error("Unexpected HF-Net BPU output: "+key);
       Check(hbSysAllocCachedMem(&t.sysMem[0],t.properties.alignedByteSize), "output allocation");
     }
-    if (det_<0 || local_<0 || global_<0) throw std::runtime_error("Missing HF-Net output");
+    if (det_<0 || local_<0 || (count==3 && global_<0)) throw std::runtime_error("Missing HF-Net output");
   }
 
+  bool HasGlobalHead() const override { return global_>=0; }
   bool Infer(const cv::Mat& gray, HfNetRawOutput* out) override {
     return InferWithOptions(gray,out,true);
   }
@@ -140,7 +141,7 @@ class BpuModel final : public INeuralFeatureBackend {
       raw.local_desc_map.resize(local.total());
       cv::Mat normalized(local.size(),CV_32F,raw.local_desc_map.data());
       for (int c=0;c<raw.local_dim;++c) cv::divide(local.row(c),norms,normalized.row(c));
-      if (compute_global) {
+      if (compute_global && HasGlobalHead()) {
         const auto* g=data(global_);
         raw.global_desc_raw.assign(g,g+raw.global_dim);
         auto vec=cv::Mat(raw.global_desc_raw);

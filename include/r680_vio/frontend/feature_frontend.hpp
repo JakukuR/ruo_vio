@@ -61,6 +61,9 @@ class IFeatureFrontend {
                                                double* /*zncc_out*/ = nullptr) const {
     return false;
   }
+  // Translation of the previous left camera origin in the current camera frame.
+  // This only seeds matching; it is never inserted as a second IMU factor.
+  virtual void SetTranslationPrediction(std::optional<Vec3d> /*prediction*/) {}
   virtual void Reset() = 0;
 };
 
