@@ -62,8 +62,14 @@ class IFeatureFrontend {
     return false;
   }
   // Translation of the previous left camera origin in the current camera frame.
-  // This only seeds matching; it is never inserted as a second IMU factor.
+  // The velocity prediction seeds matching. The optional integrated shift
+  // tests residuals only, without inserting a second IMU factor.
   virtual void SetTranslationPrediction(std::optional<Vec3d> /*prediction*/) {}
+  virtual void SetTranslationPrediction(std::optional<Vec3d> prediction,
+                                        std::optional<Vec3d> /*integrated*/) {
+    SetTranslationPrediction(prediction);
+  }
+  [[nodiscard]] virtual size_t MotionRejections() const { return 0; }
   virtual void Reset() = 0;
 };
 

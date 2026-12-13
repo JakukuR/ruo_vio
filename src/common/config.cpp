@@ -82,6 +82,11 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
         imu["accel_noise_density"].as<double>(cfg.imu.accel_noise_density);
     cfg.imu.gyro_random_walk = imu["gyro_random_walk"].as<double>(cfg.imu.gyro_random_walk);
     cfg.imu.accel_random_walk = imu["accel_random_walk"].as<double>(cfg.imu.accel_random_walk);
+    cfg.imu.reject_impulses = imu["reject_impulses"].as<bool>(false);
+    cfg.imu.adaptive_notch = imu["adaptive_notch"].as<bool>(false);
+    cfg.imu.max_angular_accel_radps2 =
+        imu["max_angular_accel_radps2"].as<double>(cfg.imu.max_angular_accel_radps2);
+    cfg.imu.max_jerk_mps3 = imu["max_jerk_mps3"].as<double>(cfg.imu.max_jerk_mps3);
     cfg.imu.nominal_rate_hz = imu["nominal_rate_hz"].as<double>(cfg.imu.nominal_rate_hz);
   }
 
@@ -106,6 +111,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     } else {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
+    cfg.frontend.motion_consistency = fe["motion_consistency"].as<bool>(false);
     cfg.frontend.direct_interval = fe["direct_interval"].as<int>(1);
     if (cfg.frontend.direct_interval < 1 || cfg.frontend.direct_interval > 10)
       throw std::runtime_error("direct_interval must be in [1,10]");

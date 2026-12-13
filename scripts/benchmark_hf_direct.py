@@ -12,7 +12,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 FIELDS = ["valid", "lost", "init_s", "recoveries", "reloc_successes", "inertial_restarts",
           "segments", "hfnet_inferences", "hfnet_failures", "avg_frame_ms", "frame_p50_ms",
-          "frame_p99_ms"]
+          "frame_p99_ms", "gyro_repairs", "accel_repairs", "notch_samples",
+          "imu_timing_resets", "motion_rejections"]
 
 
 def relative_motion(tum, gt_csv):
@@ -73,6 +74,8 @@ def main():
     p.add_argument("out", type=Path)
     p.add_argument("sequences", type=Path, nargs="+", help="one or more .../sequence/mav0 paths")
     p.add_argument("--runner", type=Path, default=ROOT / "build/r680_vio_euroc_runner")
+    p.add_argument("--reference-direct", nargs=2, type=Path, metavar=("RUNNER", "CONFIG"),
+                   help="compare with a previous hf_direct build using the same local model")
     p.add_argument("--baseline", type=Path, help="runner built at bfaef44")
     p.add_argument("--full-model", type=Path, help="original HF-Net for --baseline")
     p.add_argument("--stress", action="store_true", help="also test lighting and blackout on V1_03")
@@ -80,6 +83,10 @@ def main():
     args.out.mkdir(exist_ok=True, parents=True)
     variants = [("hf_direct", args.runner.resolve(), ROOT / "config/euroc_hf_direct.yaml",
                  ["--hfnet-model", args.model])]
+    if args.reference_direct:
+        runner, reference_config = args.reference_direct
+        variants.append(("reference_direct", runner.resolve(), reference_config,
+                         ["--hfnet-model", args.model]))
     if args.baseline:
         if not args.full_model:
             p.error("provide --full-model with --baseline")
@@ -95,14 +102,23 @@ def main():
         writer = csv.DictWriter(stream, ["sequence", "case", "frontend", "frames", "matched",
                                          "ate_m", "pairs", "rpe_median_mm", "rpe_rmse_mm", *FIELDS])
         writer.writeheader()
+        seen = set()
         for root in args.sequences:
             name = root.resolve().parent.name
             cases = {"normal": []}
-            if args.stress and name == "V1_03_difficult":
+            # make_vio_stress links the original ground truth into each case.
+            gt = root / "state_groundtruth_estimate0"
+            if name in {"dynamic", "spikes", "vibration", "combined"} and gt.is_symlink():
+                cases = {name: []}
+                name = gt.resolve().parents[1].name
+            elif args.stress and name == "V1_03_difficult":
                 cases.update(light=["--light-stress"], blackout=["--blackout-range", "800", "820"])
             for case, extra in cases.items():
                 for mode, exe, cfg, flags in variants:
                     prefix = args.out / f"{name}-{case}-{mode}"
+                    if prefix in seen:
+                        p.error(f"duplicate result name {prefix.name}, use separate output directories")
+                    seen.add(prefix)
                     result = replay(exe, cfg, root, prefix, flags + extra)
                     writer.writerow(dict(sequence=name, case=case, frontend=mode, **result))
                     stream.flush()

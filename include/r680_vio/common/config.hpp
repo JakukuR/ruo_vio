@@ -45,6 +45,10 @@ struct ImuNoiseConfig {
   double gyro_random_walk = 2.0e-5;     // rad / (s^2 * sqrt(Hz))
   double accel_random_walk = 3.0e-3;    // m / (s^3 * sqrt(Hz))
   double nominal_rate_hz = 200.0;
+  bool reject_impulses = false;
+  bool adaptive_notch = false;
+  double max_angular_accel_radps2 = 240.;
+  double max_jerk_mps3 = 4400.;
 };
 
 enum class FrontendMode : uint8_t {
@@ -62,6 +66,7 @@ enum class HfNetStereoMode : uint8_t {
 struct OpticalFlowConfig {
   FrontendMode mode = FrontendMode::kKlt;
   HfNetStereoMode hfnet_stereo_mode = HfNetStereoMode::kLeftHfNetRightKlt;
+  bool motion_consistency = false;
   int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.
   bool hfnet_subpixel_refine = true;
   double hfnet_search_radius_px = 36.0;

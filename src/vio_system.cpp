@@ -87,6 +87,7 @@ void CopyFlowTelemetry(const OpticalFlowResult& flow, VioEstimate* est) {
 
 StereoInertialVio::StereoInertialVio(const VioConfig& config)
     : config_(config),
+      imu_conditioner_(config.imu),
       cam_left_(CameraModel::Create(config.rig.left)),
       cam_right_(CameraModel::Create(config.rig.right)),
       frontend_(MakeFrontend(config)),
@@ -138,6 +139,7 @@ void StereoInertialVio::Reset() {
   smoother_->Reset();
   safety_guard_->Reset();
   imu_queue_.clear();
+  imu_conditioner_.Reset();
   propagation_cache_.reset();
   wheel_queue_.clear();
   last_stereo_ns_ = 0;
@@ -176,16 +178,29 @@ void StereoInertialVio::Reset() {
   runtime_cam_imu_time_offset_s_ = config_.rig.cam_imu_time_offset_s;
 }
 
+ImuConditioningStats StereoInertialVio::ImuStats() const {
+  std::lock_guard<std::mutex> lock(imu_mutex_);
+  return imu_conditioner_.Stats();
+}
+
+size_t StereoInertialVio::MotionRejections() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return frontend_->MotionRejections();
+}
+
 void StereoInertialVio::PushImu(const ImuSample& sample) {
   if (!sample.gyro_radps.allFinite() || !sample.accel_mps2.allFinite())
     return;
   std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-  ImuSample aligned = sample;
-  aligned.timestamp_ns -=
+  const auto stamp = sample.timestamp_ns -
       static_cast<TimestampNs>(std::llround(runtime_cam_imu_time_offset_s_ * kSecToNs));
-  if (!imu_queue_.empty() && aligned.timestamp_ns <= imu_queue_.back().timestamp_ns) {
+  if (!imu_queue_.empty() && stamp <= imu_queue_.back().timestamp_ns) {
     return;
   }
+  // Estimate sample intervals in the IMU clock even when online time
+  // calibration changes the offset of every queued sample.
+  ImuSample aligned = imu_conditioner_.Process(sample);
+  aligned.timestamp_ns = stamp;
   imu_queue_.push_back(aligned);
   while (imu_queue_.size() > 4000) {
     imu_queue_.pop_front();
@@ -508,6 +523,8 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
   // initialization (using gyro_bias = 0 prior to init, estimated bias after init).
   std::vector<ImuSample> imu_interval;
   SO3d r_c_curr_prev;
+  Vec3d inertial_displacement = Vec3d::Zero();
+  bool motion_prior_valid = false;
   std::optional<Vec3d> endpoint_gyro_delta_c0;
   if (last_stereo_ns_ > 0) {
     imu_interval = ExtractImuInterval(last_stereo_ns_, frame.timestamp_ns);
@@ -517,18 +534,38 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       SO3d r_b_prev_curr;
       TimestampNs tc = last_stereo_ns_;
       Vec3d prev_g = imu_interval.front().gyro_radps - gyro_bias;
-      for (const auto& s : imu_interval) {
-        if (s.timestamp_ns <= tc) {
-          prev_g = s.gyro_radps - gyro_bias;
-          continue;
+      Vec3d prev_a = imu_interval.front().accel_mps2 - latest_estimate_.bias.accel;
+      const SO3d r_bw = latest_estimate_.t_w_b.so3().inverse();
+      Vec3d velocity = r_bw * latest_estimate_.velocity_w;
+      const Vec3d gravity = r_bw * Vec3d(0, 0, -kGravityMagnitude);
+      const double limit = std::clamp(4. / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
+      motion_prior_valid = latest_estimate_.valid_output &&
+                           latest_estimate_.timestamp_ns == last_stereo_ns_ &&
+                           NsToSec(frame.timestamp_ns - tc) <= .25;
+      // Midpoint propagation in the previous body frame. An inertial outage
+      // disqualifies the translation prior from deciding which points move.
+      auto advance = [&](TimestampNs stamp, const Vec3d& gyro, const Vec3d& accel) {
+        const double dt = NsToSec(stamp - tc);
+        if (dt > limit)
+          motion_prior_valid = false;
+        if (dt > 0.) {
+          const SO3d next = r_b_prev_curr * SO3d::exp(.5 * (prev_g + gyro) * dt);
+          if (motion_prior_valid && config_.frontend.motion_consistency) {
+            const Vec3d a = .5 * (r_b_prev_curr * prev_a + next * accel) + gravity;
+            inertial_displacement += (velocity + .5 * a * dt) * dt;
+            velocity += a * dt;
+          }
+          r_b_prev_curr = next;
+          tc = stamp;
         }
-        const double dt = NsToSec(s.timestamp_ns - tc);
-        const Vec3d curr_g = s.gyro_radps - gyro_bias;
-        r_b_prev_curr = r_b_prev_curr * SO3d::exp(0.5 * (prev_g + curr_g) * dt);
-        tc = s.timestamp_ns;
-        prev_g = curr_g;
-      }
-      r_b_prev_curr = r_b_prev_curr * SO3d::exp(prev_g * NsToSec(frame.timestamp_ns - tc));
+        prev_g = gyro;
+        prev_a = accel;
+      };
+      for (const auto& sample : imu_interval)
+        advance(sample.timestamp_ns, sample.gyro_radps - gyro_bias,
+                sample.accel_mps2 - latest_estimate_.bias.accel);
+      if (tc < frame.timestamp_ns)
+        advance(frame.timestamp_ns, prev_g, prev_a);
       // R_{c_curr, c_prev} = R_{bc}^T * R_{b_prev, b_curr}^T * R_{bc}
       const SO3d& r_bc = config_.rig.t_b_c0.so3();
       r_c_curr_prev = r_bc.inverse() * r_b_prev_curr.inverse() * r_bc;
@@ -544,17 +581,22 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
   }
 
   if (config_.frontend.mode == FrontendMode::kHfDirect) {
-    std::optional<Vec3d> prediction;
-    if (config_.backend.use_imu && latest_estimate_.valid_output && !imu_interval.empty()) {
+    std::optional<Vec3d> prediction, integrated;
+    if (motion_prior_valid) {
       const double dt = NsToSec(frame.timestamp_ns - last_stereo_ns_);
       const auto& bc = config_.rig.t_b_c0;
       const auto& wb = latest_estimate_.t_w_b;
-      // Constant velocity over this short interval plus the exact camera lever arm.
-      const Vec3d displacement = wb.so3().inverse() * latest_estimate_.velocity_w * dt;
-      prediction = r_c_curr_prev * (bc.so3().inverse() * (bc.translation() - displacement)) -
-                   bc.so3().inverse() * bc.translation();
+      // Use the smooth velocity prior for local search, and a separately
+      // integrated estimate to test motion consistency. Both include the lever arm.
+      auto camera_shift = [&](const Vec3d& displacement) -> Vec3d {
+        return r_c_curr_prev * (bc.so3().inverse() * (bc.translation() - displacement)) -
+               bc.so3().inverse() * bc.translation();
+      };
+      prediction = camera_shift(wb.so3().inverse() * latest_estimate_.velocity_w * dt);
+      if (config_.frontend.motion_consistency)
+        integrated = camera_shift(inertial_displacement);
     }
-    frontend_->SetTranslationPrediction(prediction);
+    frontend_->SetTranslationPrediction(prediction, integrated);
   }
   const OpticalFlowResult flow = frontend_->ProcessFrame(
       frame, r_c_curr_prev, nullptr, endpoint_gyro_delta_c0 ? &*endpoint_gyro_delta_c0 : nullptr);

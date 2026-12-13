@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -170,10 +171,16 @@ class HfDirect final : public IFeatureFrontend {
       throw std::invalid_argument("Invalid hf_direct feature budget or grid");
   }
   void SetTranslationPrediction(std::optional<Vec3d> prediction) override {
+    SetTranslationPrediction(prediction, prediction);
+  }
+  void SetTranslationPrediction(std::optional<Vec3d> prediction,
+                                std::optional<Vec3d> integrated) override {
+    integrated_ = std::move(integrated);
     translation_ = std::move(prediction);
   }
   void Reset() override {
     translation_.reset();
+    integrated_.reset();
     stereo_rotation_.reset();
     probe_frames_ = 0;
     pitch_samples_.clear();
@@ -185,7 +192,11 @@ class HfDirect final : public IFeatureFrontend {
     ticks_ = 0;
     global_desc_.resize(0);
     stats_ = {};
+    motion_rejections_ = 0;
+    dynamic_frames_left_ = 0;
+    exclusion_.clear();
   }
+  size_t MotionRejections() const override { return motion_rejections_; }
   bool HasNeuralBackend() const override { return true; }
   NeuralInferenceStats InferenceStats() const override { return stats_; }
   OpticalFlowResult ProcessFrame(const StereoFrame&, const SO3d&, const LoopKeyframeFeatures*,
@@ -198,6 +209,10 @@ class HfDirect final : public IFeatureFrontend {
       return v;
     return {right_->Width() - 1 - v.x(), right_->Height() - 1 - v.y()};
   }
+  size_t motion_rejections_ = 0;
+  int dynamic_frames_left_ = 0;
+  std::vector<int> exclusion_;
+  std::vector<Vec2d> RejectMoving(const SO3d&, std::vector<Track>&, size_t&) const;
   void RejectOutliers(const SO3d&, std::vector<Track>&) const;
   bool Stereo(const cv::Mat&, const cv::Mat&, Track&, double&) const;
   void CheckStereoAlignment(std::vector<double>& estimates);
@@ -208,7 +223,7 @@ class HfDirect final : public IFeatureFrontend {
   std::optional<SO3d> stereo_rotation_;
   int probe_frames_ = 0;
   std::vector<double> pitch_samples_;
-  std::optional<Vec3d> translation_;
+  std::optional<Vec3d> translation_, integrated_;
   OpticalFlowConfig cfg_;
   std::shared_ptr<INeuralFeatureBackend> backend_;
   std::unique_ptr<CameraModel> left_, right_;
@@ -368,6 +383,70 @@ LoopKeyframeFeatures HfDirect::NeuralStereoFeatures(FrameId id, TimestampNs stam
   return out;
 }
 
+// A textured moving plane can win a global RANSAC vote. Before fitting a
+// pose, check whether nearby depth-bearing tracks disagree coherently with
+// the inertial prediction while a spatially distributed background agrees.
+std::vector<Vec2d> HfDirect::RejectMoving(const SO3d& rotation, std::vector<Track>& next,
+                                          size_t& rejected) const {
+  std::vector<Vec2d> moving;
+  if (!cfg_.motion_consistency || !integrated_)
+    return moving;
+
+  struct Sample {
+    size_t index;
+    Vec2d error;
+  };
+  std::vector<Sample> suspect;
+  int background = 0;
+  unsigned sectors = 0;
+  for (size_t i = 0; i < next.size(); ++i) {
+    if (!next[i].f.id || !tracks_[i].f.has_right)
+      continue;
+    Vec2d uv;
+    if (!left_->Project(rotation * tracks_[i].point + *integrated_, &uv) || !uv.allFinite())
+      continue;
+    const Vec2d& observation = next[i].f.uv_left;
+    const Vec2d residual = observation - uv;
+    if (residual.squaredNorm() < 9.) {
+      ++background;
+      int x = int(3 * observation.x() / left_->Width());
+      int y = int(3 * observation.y() / left_->Height());
+      sectors |= 1u << (3 * y + x);
+    } else if (residual.squaredNorm() > 16.) {
+      suspect.push_back({i, residual});
+    }
+  }
+  if ((!dynamic_frames_left_ && (background < 5 || std::popcount(sectors) < 3)) ||
+      suspect.size() < 4)
+    return moving;
+
+  const double radius = .17 * left_->Width();
+  for (const auto& s : suspect) {
+    const Vec2d& center = next[s.index].f.uv_left;
+    int support = 0;
+    for (const auto& t : suspect) {
+      if (s.index == t.index || (center - next[t.index].f.uv_left).squaredNorm() > radius * radius)
+        continue;
+      if (s.error.dot(t.error) > .6 * s.error.norm() * t.error.norm())
+        ++support;
+    }
+    if (support >= 2)
+      moving.push_back(center);
+  }
+  // Require a stronger consensus to enter dynamic mode than to maintain it.
+  if (moving.size() < (dynamic_frames_left_ ? 4u : 10u))
+    return {};
+  for (const auto& s : suspect) {
+    if (std::any_of(moving.begin(), moving.end(), [&](const Vec2d& v) {
+          return (v - next[s.index].f.uv_left).squaredNorm() < .25 * radius * radius;
+        })) {
+      next[s.index].f.id = 0;
+      ++rejected;
+    }
+  }
+  return moving;
+}
+
 void HfDirect::RejectOutliers(const SO3d& rotation, std::vector<Track>& next) const {
   const int n = int(next.size());
   // Estimate the inter-frame transform only for outlier rejection. No pose is
@@ -432,11 +511,15 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
   else
     right = frame.right_gray;
   const double dt = NsToSec(frame.timestamp_ns - stamp_);
-  if (dt > .25)
+  if (dt > .25) {
     tracks_.clear();
+    dynamic_frames_left_ = 0;
+    exclusion_.clear();
+  }
   global_desc_.resize(0);
   LoopKeyframeFeatures pool;
-  const bool refresh = tracks_.empty() || tracks_.size() < size_t(cfg_.max_features / 2) ||
+  const bool refresh = dynamic_frames_left_ || tracks_.empty() ||
+                       tracks_.size() < size_t(cfg_.max_features / 2) ||
                        ticks_ + 1 >= cfg_.direct_interval || rotation.log().norm() > .1;
   if (external)
     pool = *external;
@@ -448,6 +531,10 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       HfNetPostProcConfig pc;
       pc.max_keypoints = std::max(260, cfg_.max_features * 2);
       pc.score_threshold = cfg_.hfnet_score_threshold;
+      if (dynamic_frames_left_) {
+        pc.max_keypoints = std::max(600, 4 * cfg_.max_features);
+        pc.score_threshold = .002;
+      }
       pool = HfNetLoopDetector(pc).PostProcess(0, frame.timestamp_ns, left.cols, left.rows, raw);
       for (auto& uv : pool.keypoints_px)
         uv.array() -= .5;
@@ -568,6 +655,10 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       f.has_right = false;
     }
   });
+  // With a long frame gap, the predicted pixel error is no longer
+  // comparable to that for an adjacent frame. Keep geometric RANSAC.
+  size_t rejected = 0;
+  auto moving = dt <= .075 ? RejectMoving(rotation, next, rejected) : std::vector<Vec2d>{};
   RejectOutliers(rotation, next);
   std::vector<uint8_t> used(m);
   std::vector<Track> active;
@@ -602,6 +693,17 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
         std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     return retry;
   }
+  motion_rejections_ += rejected;
+  if (!moving.empty())
+    dynamic_frames_left_ = 10;
+  else if (dynamic_frames_left_)
+    --dynamic_frames_left_;
+  if (exclusion_.empty())
+    exclusion_.resize(cells.size());
+  for (int& tick : exclusion_)
+    tick = std::max(0, tick - 1);
+  for (const auto& uv : moving)
+    exclusion_[cell(uv)] = 5;
   out.num_temporal_candidates = n;
   out.num_temporal_inliers = active.size();
   if (motion.size() >= 8) {
@@ -615,6 +717,12 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       const Vec2d& v = pool.keypoints_px[j];
       if (used[j] || !left_->InBounds(v, kBorder) || (!pass && cells[cell(v)] >= quota) ||
           crowded(v, cfg_.min_feature_dist_px) || pool.local_descriptors.col(j).squaredNorm() < .5)
+        continue;
+      if (dynamic_frames_left_ && (cells[cell(v)] >= quota || exclusion_[cell(v)]))
+        continue;
+      // Avoid respawning rejected tracks under new IDs on this image.
+      if (std::any_of(moving.begin(), moving.end(),
+                      [&](const Vec2d& p) { return (v - p).norm() < .07 * left.cols; }))
         continue;
       Track t;
       if (!t.host.Read(left, v))

@@ -560,4 +560,72 @@ TEST(HfNetFrontendTest, ShortOutageRestartRequiresContinuousImuAndNewStereoMotio
   }
 }
 
+TEST(HfNetFrontendTest, InvalidOrStaleImuDoesNotPolluteConditionerHistory) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.imu.reject_impulses = true;
+  StereoInertialVio vio(c);
+  vio.PushImu({10000000, Vec3d::Zero(), Vec3d::Zero()});
+  for (auto t : {5000000, 10000000})
+    vio.PushImu({t, Vec3d::Constant(9.), Vec3d::Zero()});
+  vio.PushImu({15000000, Vec3d::Constant(NAN), Vec3d::Zero()});
+  EXPECT_EQ(vio.ImuStats().gyro_repairs, 0u);
+  vio.PushImu({15000000, Vec3d::Constant(9.), Vec3d::Zero()});
+  EXPECT_EQ(vio.ImuStats().gyro_repairs, 3u);
+  EXPECT_EQ(vio.ImuStats().timing_resets, 0u);
+  vio.Reset();
+  EXPECT_EQ(vio.ImuStats().gyro_repairs, 0u);
+}
+
+TEST(HfNetFrontendTest, ConsistencyRejectsCoherentLocalMotionButNotWholeImageMotion) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  c.frontend.motion_consistency = true;
+  c.frontend.direct_interval = 3;
+  cv::Mat tex(200, 400, CV_8UC1);
+  cv::RNG(42).fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  auto frame = [&](int i, bool local) {
+    auto view = [&](int x) {
+      cv::Mat image = tex(cv::Rect(x, 0, 320, 200)).clone();
+      if (i) {
+        const int width = local ? 145 : 320;
+        tex(cv::Rect(x - 6, 0, width, 200)).copyTo(image(cv::Rect(0, 0, width, 200)));
+      }
+      return image;
+    };
+    return StereoFrame{1000000000 + i * 50000000LL, view(40), view(50)};
+  };
+  // Both an IMU outage and a missed camera frame invalidate the motion gate.
+  for (bool gap : {true, false}) {
+    auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+    ASSERT_GE(fe->ProcessFrame(frame(0, true)).num_stereo_matches, 30);
+    if (gap)
+      fe->SetTranslationPrediction(Vec3d::Zero());
+    else
+      fe->SetTranslationPrediction(Vec3d::Zero(), std::nullopt);
+    fe->ProcessFrame(frame(gap ? 2 : 1, true));
+    EXPECT_EQ(fe->MotionRejections(), 0u);
+  }
+  for (bool local : {true, false}) {
+    auto fe = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+    ASSERT_GE(fe->ProcessFrame(frame(0, local)).num_stereo_matches, 30);
+    fe->SetTranslationPrediction(Vec3d::Zero());
+    const auto next = fe->ProcessFrame(frame(1, local));
+    if (local) {
+      EXPECT_GE(fe->MotionRejections(), 8u);
+      EXPECT_GE(next.num_temporal_inliers, 12);
+      for (const auto& f : next.features)
+        if (f.age > 1) {
+          EXPECT_GT(f.uv_left.x(), 140);
+        }
+    } else {
+      EXPECT_EQ(fe->MotionRejections(), 0u);
+      EXPECT_GE(next.num_temporal_inliers, 30);
+    }
+  }
+}
+
 }  // namespace r680_vio

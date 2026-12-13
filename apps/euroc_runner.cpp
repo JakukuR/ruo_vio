@@ -619,12 +619,18 @@ int main(int argc, char** argv) try {
   const double map_tilt_deg =
       std::acos(std::clamp(latest_est.t_map_odom.so3().matrix()(2, 2), -1.0, 1.0)) * 180.0 /
       3.14159265358979323846;
+  const auto imu_stats = vio.ImuStats();
   std::cout << "Processed " << processed_frames << " frames, valid=" << valid_frames
             << ", lost=" << lost_frames << ", invalid_ratio=" << invalid_ratio
             << ", init_s=" << init_latency_s << ", recoveries=" << vio.RecoveryCount()
             << ", mean_recovery_s=" << vio.MeanRecoveryTimeS()
             << ", reloc_entries=" << vio.RelocEntryCount()
             << ", reloc_successes=" << vio.RelocSuccessCount()
+            << ", gyro_repairs=" << imu_stats.gyro_repairs
+            << ", accel_repairs=" << imu_stats.accel_repairs
+            << ", notch_samples=" << imu_stats.notch_samples
+            << ", imu_timing_resets=" << imu_stats.timing_resets
+            << ", motion_rejections=" << vio.MotionRejections()
             << ", inertial_restarts=" << vio.InertialRestartCount()
             << ", segments=" << (vio.SegmentId() + 1) << ", edge_aligned=" << edge_aligned_frames
             << ", edge_mean_chi2="

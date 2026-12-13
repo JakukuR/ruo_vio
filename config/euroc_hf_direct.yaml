@@ -35,10 +35,15 @@ imu:
   gyro_random_walk: 2.0e-5
   accel_random_walk: 3.0e-3
   nominal_rate_hz: 200.0
+  reject_impulses: true
+  adaptive_notch: true
+  max_angular_accel_radps2: 240.0
+  max_jerk_mps3: 4400.0
 
 frontend:
   mode: hf_direct
   direct_interval: 3
+  motion_consistency: true
   hfnet_intra_threads: 2
   hfnet_search_radius_px: 52
   hfnet_min_cos_sim: 0.60

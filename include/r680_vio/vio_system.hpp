@@ -18,6 +18,7 @@
 #include "r680_vio/frontend/feature_frontend.hpp"
 #include "r680_vio/frontend/local_feature_matcher.hpp"
 #include "r680_vio/frontend/optical_flow.hpp"
+#include "r680_vio/imu/conditioner.hpp"
 #include "r680_vio/loop/pose_graph.hpp"
 
 namespace r680_vio {
@@ -41,6 +42,8 @@ class StereoInertialVio {
   void Reset();
 
   void PushImu(const ImuSample& sample);
+  [[nodiscard]] ImuConditioningStats ImuStats() const;
+  [[nodiscard]] size_t MotionRejections() const;
   // Predict local odometry at a camera-clock timestamp bracketed by received IMU.
   // The most recent guarded stereo estimate is the anchor for every prediction.
   [[nodiscard]] std::optional<OdometryPrediction> PredictOdometry(TimestampNs timestamp_ns) const;
@@ -101,6 +104,7 @@ class StereoInertialVio {
   void UpdateLocalMapCache(FrameId kf_id, const SE3d& t_w_b_kf);
 
   VioConfig config_;
+  ImuConditioner imu_conditioner_;
   std::unique_ptr<CameraModel> cam_left_;
   std::unique_ptr<CameraModel> cam_right_;
   std::unique_ptr<IFeatureFrontend> frontend_;

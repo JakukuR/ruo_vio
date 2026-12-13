@@ -30,6 +30,7 @@ add_library(r680_vio_core STATIC
   src/common/config.cpp
   src/common/camera_model.cpp
   src/imu/preintegrator.cpp
+  src/imu/conditioner.cpp
   src/frontend/optical_flow.cpp
   src/frontend/hfnet_frontend.cpp
   src/frontend/hf_direct.cpp

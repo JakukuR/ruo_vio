@@ -1,5 +1,7 @@
 # ruo_vio
 
+**抗扰动实验**　[四条 EuRoC 序列与消融结果](docs/robust-vio.md) · [逐次数据](docs/robust-vio-metrics.csv) · [生成可复现的 IMU 与动态前景扰动](scripts/make_vio_stress.py)
+
 **无 KLT 入口**　[复现说明、实测与局限](docs/hf-direct.md) · [EuRoC 参数](config/euroc_hf_direct.yaml) · [直接匹配前端](src/frontend/hf_direct.cpp)
 
 使用 `frontend.mode: hf_direct` 启用 HF-Net 局部描述子、双向归一化图像块匹配和五关键帧滑窗。下方的 Hybrid 架构图与既有板端数据属于原方案。

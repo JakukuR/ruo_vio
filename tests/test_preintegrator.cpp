@@ -2,6 +2,7 @@
 
 #include <Eigen/Eigenvalues>
 
+#include "r680_vio/imu/conditioner.hpp"
 #include "r680_vio/imu/preintegrator.hpp"
 
 namespace r680_vio {
@@ -132,6 +133,72 @@ TEST(PreintegratorTest, ShockAndSaturationInflateCovarianceAndFlagShock) {
   const double calm_vel_var = calm.Covariance().block<3, 3>(3, 3).trace();
   EXPECT_GT(shocked_vel_var, 20.0 * calm_vel_var);
   EXPECT_TRUE(shocked.SqrtInformation().allFinite());
+}
+
+TEST(ImuConditionerTest, DefaultsAreTransparentAndBadRatesAreRejectedWhenEnabled) {
+  ImuNoiseConfig cfg;
+  ImuConditioner passthrough(cfg);
+  for (int i = 0; i < 200; ++i) {
+    ImuSample input{i * 5000000LL, {i % 2 ? 8. : -8., 0., 0.}, {0., 0., i % 2 ? 50. : -50.}};
+    const auto output = passthrough.Process(input);
+    EXPECT_EQ(output.timestamp_ns, input.timestamp_ns);
+    EXPECT_EQ(output.gyro_radps, input.gyro_radps);
+    EXPECT_EQ(output.accel_mps2, input.accel_mps2);
+  }
+  cfg.nominal_rate_hz = 0.;
+  cfg.adaptive_notch = true;
+  EXPECT_THROW((void)ImuConditioner(cfg), std::invalid_argument);
+}
+
+TEST(ImuConditionerTest, RejectsTransientOnAffectedAxesAndReacquiresSustainedStep) {
+  ImuNoiseConfig cfg;
+  cfg.reject_impulses = true;
+  ImuConditioner filter(cfg);
+  auto apply = [&](int i, double rate, double accel) {
+    return filter.Process({i * 5000000LL, {rate, .02 * i, 0}, {0, accel, 9.81}});
+  };
+  apply(0, 0, 0);
+  for (int i = 1; i <= 2; ++i) {
+    const auto clean = apply(i, 8, -45);
+    EXPECT_DOUBLE_EQ(clean.gyro_radps.x(), 0.);
+    EXPECT_DOUBLE_EQ(clean.gyro_radps.y(), .02 * i);
+    EXPECT_DOUBLE_EQ(clean.accel_mps2.y(), 0.);
+  }
+  EXPECT_DOUBLE_EQ(apply(3, 0, 0).gyro_radps.x(), 0.);
+  EXPECT_EQ(filter.Stats().gyro_repairs, 2u);
+  EXPECT_EQ(filter.Stats().accel_repairs, 2u);
+  apply(4, 4, 0);
+  apply(5, 4, 0);
+  EXPECT_DOUBLE_EQ(apply(6, 4, 0).gyro_radps.x(), 4.);
+  EXPECT_DOUBLE_EQ(apply(12, 0, 0).gyro_radps.x(), 0.);
+  EXPECT_EQ(filter.Stats().timing_resets, 1u);
+  filter.Reset();
+  EXPECT_EQ(filter.Stats().gyro_repairs, 0u);
+  EXPECT_DOUBLE_EQ(apply(0, 3, 0).gyro_radps.x(), 3.);
+}
+
+TEST(ImuConditionerTest, SuppressesHighFrequencyLinesButPreservesManeuversAndGravity) {
+  ImuNoiseConfig cfg;
+  cfg.reject_impulses = cfg.adaptive_notch = true;
+  ImuConditioner filter(cfg);
+  double high = 0., low = 0., high_accel = 0.;
+  for (int i = 0; i < 1000; ++i) {
+    const double t = i * .005;
+    const double motion = 3. * std::sin(2 * M_PI * 3 * t);
+    auto clean = filter.Process({i * 5000000LL,
+                                 {.5 + .17 * std::sin(2 * M_PI * 69 * t), motion, 0},
+                                 {0, 0, 9.81 + 3.5 * std::cos(2 * M_PI * 85 * t)}});
+    if (i >= 300) {
+      high += std::pow(clean.gyro_radps.x() - .5, 2);
+      high_accel += std::pow(clean.accel_mps2.z() - 9.81, 2);
+      low += std::pow(clean.gyro_radps.y() - motion, 2);
+    }
+  }
+  EXPECT_LT(std::sqrt(high / 700), .04);
+  EXPECT_LT(std::sqrt(high_accel / 700), .65);
+  EXPECT_LT(low, 1e-10);
+  EXPECT_EQ(filter.Stats().gyro_repairs, 0u);
+  EXPECT_GT(filter.Stats().notch_samples, 800u);
 }
 
 }  // namespace
