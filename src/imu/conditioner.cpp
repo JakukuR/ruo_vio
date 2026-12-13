@@ -15,7 +15,9 @@ constexpr int kHigh = 118;
 }  // namespace
 
 ImuConditioner::ImuConditioner(const ImuNoiseConfig& config) : cfg_(config) {
-  if ((cfg_.reject_impulses || cfg_.adaptive_notch) &&
+  if (!(cfg_.adaptive_noise_gain >= 0 && cfg_.adaptive_noise_gain <= 1))
+    throw std::invalid_argument("IMU adaptive_noise_gain must be in [0, 1]");
+  if ((cfg_.reject_impulses || cfg_.adaptive_notch || cfg_.adaptive_noise_gain > 0) &&
       (!(cfg_.nominal_rate_hz > 0) || !std::isfinite(cfg_.nominal_rate_hz) ||
        !(cfg_.max_angular_accel_radps2 > 0) || !std::isfinite(cfg_.max_angular_accel_radps2) ||
        !(cfg_.max_jerk_mps3 > 0) || !std::isfinite(cfg_.max_jerk_mps3)))
@@ -25,6 +27,8 @@ ImuConditioner::ImuConditioner(const ImuNoiseConfig& config) : cfg_(config) {
 void ImuConditioner::Reset() {
   stats_ = {};
   axes_ = {};
+  gyro_noise_ = accel_noise_ = {};
+  vibrating_ = false;
   count_ = 0;
   last_ns_.reset();
 }
@@ -86,12 +90,29 @@ double ImuConditioner::Axis::Filter(double sample, int count, double min_rms, bo
   return result;
 }
 
+// A second difference cancels a constant rate of change. For uncorrelated
+// samples its variance is six times the original per-axis variance. Here we
+// use this as a high-frequency energy proxy, not a new white noise calibration.
+double ImuConditioner::NoiseTracker::Update(const Vec3d& value, int count, double dt) {
+  const Vec3d next = value - last;
+  if (count >= 2) {
+    const double instant = (next - delta).squaredNorm() / 18.;
+    const double alpha = dt / (.12 + dt);
+    power += alpha * (instant - power);
+  }
+  delta = next;
+  last = value;
+  return power;
+}
+
 ImuSample ImuConditioner::Process(const ImuSample& sample) {
-  if (!cfg_.reject_impulses && !cfg_.adaptive_notch)
+  if (!cfg_.reject_impulses && !cfg_.adaptive_notch && cfg_.adaptive_noise_gain == 0)
     return sample;
   const double dt = last_ns_ ? NsToSec(sample.timestamp_ns - *last_ns_) : 0;
   if (last_ns_ && std::abs(dt * cfg_.nominal_rate_hz - 1) > .25) {
     axes_ = {};
+    gyro_noise_ = accel_noise_ = {};
+    vibrating_ = false;
     count_ = 0;
     ++stats_.timing_resets;
   }
@@ -118,6 +139,28 @@ ImuSample ImuConditioner::Process(const ImuSample& sample) {
   }
   if (filtered)
     ++stats_.notch_samples;
+  if (cfg_.adaptive_noise_gain > 0) {
+    // Measure the residual after any impulse repair and notch filtering.
+    const double g = gyro_noise_.Update(out.gyro_radps, count_, dt);
+    const double a = accel_noise_.Update(out.accel_mps2, count_, dt);
+    // Enter on persistent high-frequency energy, release at 80% RMS.
+    // Normalize the two streams separately so accelerometer noise cannot
+    // loosen gyro constraints. Only excess energy is fed back.
+    constexpr double kGyroRms = .065;  // rad/s
+    constexpr double kAccelRms = 1.6;  // m/s^2
+    const double gyro_level = g / (kGyroRms * kGyroRms);
+    const double accel_level = a / (kAccelRms * kAccelRms);
+    vibrating_ = std::max(gyro_level, accel_level) > (vibrating_ ? .64 : 1.);
+    if (vibrating_) {
+      ++stats_.vibration_samples;
+      out.noise.gyro = 1. + cfg_.adaptive_noise_gain * std::clamp(gyro_level - .64, 0., 3.);
+      out.noise.accel =
+          1. + cfg_.adaptive_noise_gain * std::clamp(16. * (accel_level - .64), 0., 99.);
+    }
+    ++stats_.noise_updates;
+    stats_.gyro_variance_sum += out.noise.gyro;
+    stats_.accel_variance_sum += out.noise.accel;
+  }
   // After warm-up we need only the phase of the 16-sample update cycle.
   if (++count_ == 64 + 16)
     count_ = 64;

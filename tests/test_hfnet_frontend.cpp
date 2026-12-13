@@ -374,6 +374,33 @@ TEST(HfNetFrontendTest, DirectStereoUsesOneInferenceAndAssociatesBeyondPatchRadi
   EXPECT_THROW(MakeHfDirect(c, nullptr), std::runtime_error);
 }
 
+TEST(HfNetFrontendTest, NoisyRightImageOnlyAttenuatesStereoMeasurement) {
+  VioConfig cfg;
+  cfg.rig = MakeTestRig();
+  cfg.frontend.max_features = 48;
+  cfg.frontend.min_feature_dist_px = 12;
+  cv::Mat tex(200, 400, CV_8UC1), noise(200, 320, CV_8SC1);
+  cv::RNG rng(13);
+  rng.fill(tex, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(tex, tex, {5, 5}, 1.);
+  rng.fill(noise, cv::RNG::NORMAL, 0., 5.);
+  cv::Mat right;
+  cv::add(tex(cv::Rect(50, 0, 320, 200)), noise, right, cv::noArray(), CV_8U);
+  for (double gain : {0., 1.}) {
+    cfg.frontend.observation_noise_gain = gain;
+    auto frontend = MakeHfDirect(cfg, std::make_shared<SyntheticHfNetBackend>());
+    auto flow = frontend->ProcessFrame({1000000000, tex(cv::Rect(40, 0, 320, 200)), right});
+    ASSERT_GT(flow.num_stereo_matches, 20);
+    for (const auto& f : flow.features) {
+      EXPECT_EQ(f.obs_sigma_scale, 1.);
+      if (f.has_right)
+        EXPECT_EQ(f.RightSigmaScale() > 1., gain > 0.);
+    }
+  }
+  cfg.frontend.observation_noise_gain = 2.;
+  EXPECT_THROW(MakeHfDirect(cfg, std::make_shared<SyntheticHfNetBackend>()), std::invalid_argument);
+}
+
 TEST(HfNetFrontendTest, DirectStereoRejectsFlatRightInsteadOfForgingDepth) {
   VioConfig c;
   c.rig = MakeTestRig();

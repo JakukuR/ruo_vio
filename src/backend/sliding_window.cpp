@@ -21,6 +21,29 @@ inline double HuberWeight(double err_norm, double delta) {
   return delta / err_norm;
 }
 
+// Use the same pixel likelihood for LM acceptance, Schur elimination and
+// square-root marginalization. The Cauchy knee scales with the observation.
+struct PixelLoss {
+  double delta;
+  bool cauchy;
+
+  PixelLoss(const BackendConfig& cfg, double sigma_scale)
+      : delta(cfg.cauchy_scale_px > 0 ? cfg.cauchy_scale_px * std::max(1., sigma_scale)
+                                      : cfg.huber_delta_px),
+        cauchy(cfg.cauchy_scale_px > 0) {}
+
+  double Cost(double norm) const {
+    if (cauchy)
+      return .5 * delta * delta * std::log1p(norm * norm / (delta * delta));
+    const double q = std::min(norm, delta);
+    return q * (norm - .5 * q);
+  }
+
+  double Weight(double norm) const {
+    return cauchy ? 1. / (1. + norm * norm / (delta * delta)) : HuberWeight(norm, delta);
+  }
+};
+
 // Lift the measured velocity of the host pixel into its normalized-bearing
 // chart. The host's own left reprojection then has zero direct timing column.
 bool LiftPixelVelocity(const CameraModel& camera, const Vec3d& ray, const Vec2d& pixel_velocity,
@@ -49,6 +72,8 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
       imu_cfg_(imu_cfg),
       cam_left_(CameraModel::Create(rig_cfg.left)),
       cam_right_(CameraModel::Create(rig_cfg.right)) {
+  if (!(backend_cfg_.cauchy_scale_px >= 0.) || !std::isfinite(backend_cfg_.cauchy_scale_px))
+    throw std::invalid_argument("backend.cauchy_scale_px must be finite and non-negative");
   if (backend_cfg_.estimate_td || backend_cfg_.fej)
     backend_cfg_.inverse_depth = true;
   if (backend_cfg_.inverse_depth)
@@ -422,7 +447,7 @@ Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_c
     if (observation == frame.observations.end())
       continue;
     auto accumulate = [&](const CameraModel& camera, const SE3d& extr, const Vec2d& pixel,
-                          const Vec2d& velocity) {
+                          const Vec2d& velocity, double sigma_scale) {
       const SE3d relative = (frame.t_w_b * extr).inverse() * host_camera;
       const Vec3d scaled = relative.so3() * bearing + relative.translation() / local.z();
       Eigen::Matrix<double, 2, 3> projection;
@@ -433,15 +458,17 @@ Vec3d SlidingWindowSmoother::InitialHostBearing(FeatureId id, const SE3d& host_c
       if (correct_time)
         residual -= velocity * td_delta_;
       const Eigen::Matrix2d jac = projection * relative.rotationMatrix().leftCols<2>();
-      const double weight = HuberWeight(residual.norm(), backend_cfg_.huber_delta_px);
+      const double scale = backend_cfg_.cauchy_scale_px > 0 ? std::max(1., sigma_scale) : 1.;
+      const double weight =
+          PixelLoss(backend_cfg_, scale).Weight(residual.norm()) / (scale * scale);
       angular_hessian += weight * jac.transpose() * jac;
       angular_gradient += weight * jac.transpose() * residual;
     };
     accumulate(*cam_left_, rig_cfg_.t_b_c0, observation->second.uv_left,
-               observation->second.velocity_left);
+               observation->second.velocity_left, observation->second.obs_sigma_scale);
     if (observation->second.has_right)
       accumulate(*cam_right_, rig_cfg_.t_b_c1, observation->second.uv_right,
-                 observation->second.velocity_right);
+                 observation->second.velocity_right, observation->second.RightSigmaScale());
   }
   Eigen::LDLT<Eigen::Matrix2d> solver(angular_hessian);
   if (solver.info() == Eigen::Success && solver.isPositive()) {
@@ -623,9 +650,8 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       if (visible)
         error = predicted - uv - velocity * (timed ? td_delta_ : 0.0);
       const double norm = visible ? error.norm() : gate;
-      const double capped = std::min(norm, gate),
-                   quadratic = std::min(capped, backend_cfg_.huber_delta_px);
-      cost += obs_invvar * quadratic * (capped - 0.5 * quadratic);
+      const PixelLoss loss(backend_cfg_, sigma_scale);
+      cost += obs_invvar * loss.Cost(std::min(norm, gate));
       if (!h || !visible || norm > gate)
         return;
       const Vec3d host_j =
@@ -652,7 +678,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       jtarget.rightCols<3>() = proj * camera_extr.rotationMatrix().transpose() * SO3d::hat(body);
       const Vec2d depth =
           proj * rot * ((host_pose * extr).translation() - target_cam_j.translation());
-      const double weight = HuberWeight(norm, backend_cfg_.huber_delta_px) * obs_invvar;
+      const double weight = loss.Weight(norm) * obs_invvar;
 
       auto add_target_block = [&](int target_idx, const Eigen::Matrix<double, 2, 6>& jt_blk) {
         const int offset = target_idx * kStateDim;
@@ -718,7 +744,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     if (feature.has_right)
       camera_factor(*cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
                     feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
-                    feature.obs_sigma_scale);
+                    feature.RightSigmaScale());
   }
   if (h) {
     const double inverse = 1.0 / curvature;
@@ -1760,6 +1786,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
     auto accumulate_camera = [&](int kf_idx, const CameraIntrinsics& intr, const SE3d& t_b_c,
                                  const Mat3d& r_bc_t, const CameraModel& cam, const Vec2d& uv_meas,
                                  double sigma_scale) {
+      const PixelLoss loss(backend_cfg_, sigma_scale);
       const double obs_inv_var = inv_px_var / std::pow(std::max(1.0, sigma_scale), 2);
       const RowPoseEval rp = EvalRollingShutterRowPose(kf_idx, uv_meas.y(), intr, false);
       const SE3d& t_w_b = rp.t_w_b;
@@ -1771,8 +1798,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
       if (evaluate) {
         const double norm = visible ? (uv_pred - uv_meas).norm() : outlier_gate_px;
         const double capped = std::min(norm, outlier_gate_px);
-        const double quadratic = std::min(capped, backend_cfg_.huber_delta_px);
-        cost += obs_inv_var * quadratic * (capped - 0.5 * quadratic);
+        cost += obs_inv_var * loss.Cost(capped);
       }
       if (!visible || !linearize)
         return;
@@ -1781,7 +1807,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
       if (err_norm > outlier_gate_px) {
         return;  // Graduated outlier gate
       }
-      const double w = HuberWeight(err_norm, backend_cfg_.huber_delta_px) * obs_inv_var;
+      const double w = loss.Weight(err_norm) * obs_inv_var;
 
       const Mat3d r_wc_t = r_bc_t * t_w_b.so3().matrix().transpose();
       Eigen::Matrix<double, 3, 6> d_pc_d_pose;
@@ -1829,7 +1855,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
                         o.feat->uv_left, o.feat->obs_sigma_scale);
       if (o.feat->has_right) {
         accumulate_camera(o.kf_idx, rig_cfg_.right, rig_cfg_.t_b_c1, r_bc1_t, *cam_right_,
-                          o.feat->uv_right, o.feat->obs_sigma_scale);
+                          o.feat->uv_right, o.feat->RightSigmaScale());
       }
     }
 
@@ -2120,7 +2146,8 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
         const auto it = kf.observations.find(fid);
         if (it == kf.observations.end())
           continue;
-        auto add_lm = [&](const SE3d& t_b_c, const CameraModel& cam, const Vec2d& uv_meas) {
+        auto add_lm = [&](const SE3d& t_b_c, const CameraModel& cam, const Vec2d& uv_meas,
+                          double scale) {
           const SE3d t_w_c = kf.t_w_b * t_b_c;
           const Vec3d p_c = t_w_c.inverse() * lm.p_w;
           Vec2d uv_pred;
@@ -2130,15 +2157,17 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
           const Vec2d err = uv_pred - uv_meas;
           if (err.norm() > gate_px)
             return;
-          const double w = HuberWeight(err.norm(), backend_cfg_.huber_delta_px) * inv_px_var;
+          const double sigma = backend_cfg_.cauchy_scale_px > 0 ? std::max(1., scale) : 1.;
+          const double w =
+              PixelLoss(backend_cfg_, sigma).Weight(err.norm()) * inv_px_var / (sigma * sigma);
           const Eigen::Matrix<double, 2, 3> j_lm = j_proj * t_w_c.so3().matrix().transpose();
           h_ll += w * (j_lm.transpose() * j_lm);
           b_l += w * (j_lm.transpose() * err);
           ++obs_cnt;
         };
-        add_lm(rig_cfg_.t_b_c0, *cam_left_, it->second.uv_left);
+        add_lm(rig_cfg_.t_b_c0, *cam_left_, it->second.uv_left, it->second.obs_sigma_scale);
         if (it->second.has_right) {
-          add_lm(rig_cfg_.t_b_c1, *cam_right_, it->second.uv_right);
+          add_lm(rig_cfg_.t_b_c1, *cam_right_, it->second.uv_right, it->second.RightSigmaScale());
         }
       }
       if (obs_cnt >= 2) {
@@ -2739,9 +2768,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
             return;
           }
 
-          const double sqrt_w =
-              std::sqrt(HuberWeight(norm, backend_cfg_.huber_delta_px)) * inv_px_sigma /
-              std::max(1.0, sigma_scale);
+          const double sqrt_w = std::sqrt(PixelLoss(backend_cfg_, sigma_scale).Weight(norm)) *
+                                inv_px_sigma / std::max(1.0, sigma_scale);
           Eigen::Matrix<double, 2, 6> jhost, jtarget;
           jhost.leftCols<3>() = rho_j * proj * rot;
           jtarget.leftCols<3>() = -jhost.leftCols<3>();
@@ -2785,7 +2813,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
         if (feature.has_right) {
           add_cam(*cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
                   feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
-                  feature.obs_sigma_scale);
+                  feature.RightSigmaScale());
         }
       }
 
@@ -2860,9 +2888,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
       if (err_norm > 15.0) {
         return;
       }
-      const double sqrt_w =
-          std::sqrt(HuberWeight(err_norm, backend_cfg_.huber_delta_px)) * inv_px_sigma /
-          std::max(1.0, sigma_scale);
+      const double sqrt_w = std::sqrt(PixelLoss(backend_cfg_, sigma_scale).Weight(err_norm)) *
+                            inv_px_sigma / std::max(1.0, sigma_scale);
 
       const Mat3d r_wc_t = r_bc_t * t_w_b.so3().matrix().transpose();
       Eigen::Matrix<double, 3, 6> d_pc_d_pose;
@@ -2898,7 +2925,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
                         o.feat->uv_left, o.feat->obs_sigma_scale);
       if (o.feat->has_right) {
         accumulate_camera(o.kf_idx, rig_cfg_.right, rig_cfg_.t_b_c1, r_bc1_t, *cam_right_,
-                          o.feat->uv_right, o.feat->obs_sigma_scale);
+                          o.feat->uv_right, o.feat->RightSigmaScale());
       }
     }
 
@@ -3308,13 +3335,14 @@ VioEstimate SlidingWindowSmoother::RollbackAndPropagateImu(
         pa = s.accel_mps2;
         continue;
       }
-      pi.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - t_cursor));
+      pi.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - t_cursor), s.noise);
       t_cursor = s.timestamp_ns;
       pg = s.gyro_radps;
       pa = s.accel_mps2;
     }
     if (timestamp_ns > t_cursor) {
-      pi.Integrate(pg, pa, pg, pa, NsToSec(timestamp_ns - t_cursor));
+      pi.Integrate(pg, pa, pg, pa, NsToSec(timestamp_ns - t_cursor),
+                   imu_since_last_kf_.back().noise);
     }
     pi.PredictState(anchor.t_w_b, anchor.velocity_w, anchor.bias, gravity_w_, &est.t_w_b,
                     &est.velocity_w);
@@ -3717,14 +3745,14 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
         continue;
       }
       const double dt = NsToSec(s.timestamp_ns - t_cursor);
-      preint->Integrate(prev_g, prev_a, s.gyro_radps, s.accel_mps2, dt);
+      preint->Integrate(prev_g, prev_a, s.gyro_radps, s.accel_mps2, dt, s.noise);
       t_cursor = s.timestamp_ns;
       prev_g = s.gyro_radps;
       prev_a = s.accel_mps2;
     }
     if (flow.timestamp_ns > t_cursor) {
       const double dt = NsToSec(flow.timestamp_ns - t_cursor);
-      preint->Integrate(prev_g, prev_a, prev_g, prev_a, dt);
+      preint->Integrate(prev_g, prev_a, prev_g, prev_a, dt, imu_since_last_kf_.back().noise);
     }
     preint->PredictState(prev_kf.t_w_b, prev_kf.velocity_w, prev_kf.bias, gravity_w_, &curr.t_w_b,
                          &curr.velocity_w);

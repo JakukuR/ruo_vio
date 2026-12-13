@@ -47,6 +47,7 @@ struct ImuNoiseConfig {
   double nominal_rate_hz = 200.0;
   bool reject_impulses = false;
   bool adaptive_notch = false;
+  double adaptive_noise_gain = 0.;  // 0 disables online variance feedback, 1 uses full gain.
   double max_angular_accel_radps2 = 240.;
   double max_jerk_mps3 = 4400.;
 };
@@ -67,6 +68,7 @@ struct OpticalFlowConfig {
   FrontendMode mode = FrontendMode::kKlt;
   HfNetStereoMode hfnet_stereo_mode = HfNetStereoMode::kLeftHfNetRightKlt;
   bool motion_consistency = false;
+  double observation_noise_gain = 0.;  // Interpolate patch covariance with legacy weighting.
   int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.
   bool hfnet_subpixel_refine = true;
   double hfnet_search_radius_px = 36.0;
@@ -125,6 +127,7 @@ struct BackendConfig {
   int window_size = 8;
   int max_gn_iterations = 5;
   double huber_delta_px = 2.0;
+  double cauchy_scale_px = 0.;  // Positive selects Cauchy for tracked pixels, 0 keeps Huber.
   double pixel_noise_sigma = 1.0;
   double min_parallax_px = 12.0;
   int min_tracked_for_non_kf = 55;

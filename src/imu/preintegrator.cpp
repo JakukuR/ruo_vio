@@ -56,7 +56,7 @@ void ImuPreintegrator::Reset(const ImuBias& linearization_bias) {
 }
 
 void ImuPreintegrator::Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, const Vec3d& gyro_1,
-                                 const Vec3d& accel_1, double dt_s) {
+                                 const Vec3d& accel_1, double dt_s, ImuNoiseScale noise_scale) {
   if (dt_s <= 0.0) {
     return;
   }
@@ -125,6 +125,12 @@ void ImuPreintegrator::Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, cons
       1.0 + 0.005 * w_excess * w_excess + std::min(3.0, 2e-6 * jerk_excess * jerk_excess);
   double accel_dyn_scale =
       1.0 + 0.04 * a_excess * a_excess + 5e-4 * jerk_excess * jerk_excess;
+  // The online high-frequency estimate overlaps with jerk inflation.
+  // Use the larger variance, retaining the separate saturation guards.
+  if (noise_.adaptive_noise_gain > 0.) {
+    gyro_dyn_scale = std::max(gyro_dyn_scale, noise_scale.gyro);
+    accel_dyn_scale = std::max(accel_dyn_scale, noise_scale.accel);
+  }
   if (gyro_saturated) {
     gyro_dyn_scale *= 16.0;
   } else if (accel_saturated) {

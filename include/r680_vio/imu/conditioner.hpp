@@ -12,6 +12,10 @@ struct ImuConditioningStats {
   size_t accel_repairs = 0;
   size_t notch_samples = 0;
   size_t timing_resets = 0;
+  size_t vibration_samples = 0;
+  size_t noise_updates = 0;
+  double gyro_variance_sum = 0.;
+  double accel_variance_sum = 0.;
 };
 
 // A causal, fixed-memory filter shared by initialization, high-rate prediction,
@@ -35,6 +39,13 @@ class ImuConditioner {
     double Filter(double sample, int count, double min_rms, bool* filtered);
     int Peak(double min_rms) const;
   };
+  struct NoiseTracker {
+    Vec3d last = Vec3d::Zero(), delta = Vec3d::Zero();
+    double power = 0.;
+    double Update(const Vec3d& value, int count, double dt);
+  };
+  NoiseTracker gyro_noise_, accel_noise_;
+  bool vibrating_ = false;
   ImuNoiseConfig cfg_;
   ImuConditioningStats stats_;
   std::optional<TimestampNs> last_ns_;

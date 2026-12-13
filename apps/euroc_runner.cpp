@@ -620,6 +620,9 @@ int main(int argc, char** argv) try {
       std::acos(std::clamp(latest_est.t_map_odom.so3().matrix()(2, 2), -1.0, 1.0)) * 180.0 /
       3.14159265358979323846;
   const auto imu_stats = vio.ImuStats();
+  auto mean_scale = [&](double total) {
+    return imu_stats.noise_updates ? total / imu_stats.noise_updates : 1.;
+  };
   std::cout << "Processed " << processed_frames << " frames, valid=" << valid_frames
             << ", lost=" << lost_frames << ", invalid_ratio=" << invalid_ratio
             << ", init_s=" << init_latency_s << ", recoveries=" << vio.RecoveryCount()
@@ -629,6 +632,10 @@ int main(int argc, char** argv) try {
             << ", gyro_repairs=" << imu_stats.gyro_repairs
             << ", accel_repairs=" << imu_stats.accel_repairs
             << ", notch_samples=" << imu_stats.notch_samples
+            << ", noise_updates=" << imu_stats.noise_updates
+            << ", vibration_samples=" << imu_stats.vibration_samples
+            << ", gyro_variance_mean=" << mean_scale(imu_stats.gyro_variance_sum)
+            << ", accel_variance_mean=" << mean_scale(imu_stats.accel_variance_sum)
             << ", imu_timing_resets=" << imu_stats.timing_resets
             << ", motion_rejections=" << vio.MotionRejections()
             << ", inertial_restarts=" << vio.InertialRestartCount()

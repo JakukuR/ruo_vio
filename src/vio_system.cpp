@@ -261,7 +261,7 @@ std::optional<OdometryPrediction> StereoInertialVio::PredictAt(
     const double f = (start - a.timestamp_ns) / span, g = (stop - a.timestamp_ns) / span;
     const Vec3d dw = b.gyro_radps - a.gyro_radps, da = b.accel_mps2 - a.accel_mps2;
     preint.Integrate(a.gyro_radps + f * dw, a.accel_mps2 + f * da, a.gyro_radps + g * dw,
-                     a.accel_mps2 + g * da, NsToSec(stop - start));
+                     a.accel_mps2 + g * da, NsToSec(stop - start), b.noise);
   }
   OdometryPrediction output = state;
   output.timestamp_ns = target;
@@ -994,7 +994,8 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
           pa = s.accel_mps2;
           continue;
         }
-        pre_guess.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc));
+        pre_guess.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc),
+                            s.noise);
         tc = s.timestamp_ns;
         pg = s.gyro_radps;
         pa = s.accel_mps2;
@@ -1076,7 +1077,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
           pa = s.accel_mps2;
           continue;
         }
-        pre_lm.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc));
+        pre_lm.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc), s.noise);
         tc = s.timestamp_ns;
         pg = s.gyro_radps;
         pa = s.accel_mps2;

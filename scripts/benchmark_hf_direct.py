@@ -13,11 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 FIELDS = ["valid", "lost", "init_s", "recoveries", "reloc_successes", "inertial_restarts",
           "segments", "hfnet_inferences", "hfnet_failures", "avg_frame_ms", "frame_p50_ms",
           "frame_p99_ms", "gyro_repairs", "accel_repairs", "notch_samples",
-          "imu_timing_resets", "motion_rejections"]
+          "imu_timing_resets", "motion_rejections", "vibration_samples", "gyro_variance_mean",
+          "accel_variance_mean", "rotation_rmse_deg"]
 
 
 def relative_motion(tum, gt_csv):
-    """Relative translation RMSE in the starting IMU frame over exactly 0.5 s."""
+    """Relative translation and rotation errors in the starting IMU frame over 0.5 s."""
     est = np.loadtxt(tum, ndmin=2)
     gt = np.loadtxt(gt_csv, delimiter=",", usecols=range(8))
     gt[:, 0] *= 1e-9
@@ -39,7 +40,22 @@ def relative_motion(tum, gt_csv):
         return v + 2 * np.cross(xyz, np.cross(xyz, v) - w * v)
 
     errs = np.linalg.norm(delta(est, [4, 5, 6, 7]) - delta(gt, [5, 6, 7, 4]), axis=1)
-    return {"pairs": len(i), "rpe_median_mm": round(1000 * np.median(errs), 3),
+
+    def relative_quaternion(data, columns):
+        # q_i^{-1} * q_j in xyzw order, invariant to global alignment.
+        q = data[:, columns]
+        q /= np.linalg.norm(q, axis=1, keepdims=True)
+        u, v = q[i, :3], q[j, :3]
+        a, b = q[i, 3:], q[j, 3:]
+        xyz = a * v - b * u - np.cross(u, v)
+        return np.hstack((xyz, a * b + np.sum(u * v, axis=1, keepdims=True)))
+
+    ref = relative_quaternion(gt, [5, 6, 7, 4])
+    pred = relative_quaternion(est, [4, 5, 6, 7])
+    cosine = np.abs(np.sum(pred * ref, axis=1)).clip(0., 1.)
+    angles = np.rad2deg(2 * np.arccos(cosine))
+    return {"rotation_rmse_deg": round(np.sqrt(np.mean(angles**2)), 5),
+            "pairs": len(i), "rpe_median_mm": round(1000 * np.median(errs), 3),
             "rpe_rmse_mm": round(1000 * np.sqrt(np.mean(errs**2)), 3)}
 
 

@@ -38,10 +38,17 @@ constexpr double kSecToNs = 1e9;
   return static_cast<double>(dt_ns) * kNsToSec;
 }
 
+// Variance multipliers for the integration interval ending at this sample.
+struct ImuNoiseScale {
+  double gyro = 1.;
+  double accel = 1.;
+};
+
 struct ImuSample {
   TimestampNs timestamp_ns = 0;
   Vec3d gyro_radps = Vec3d::Zero();
   Vec3d accel_mps2 = Vec3d::Zero();
+  ImuNoiseScale noise{};
 };
 
 struct WheelSample {
@@ -67,6 +74,8 @@ struct TrackedFeature {
   double obs_sigma_scale = 1.0;  // Observation noise multiplier (e.g. 2.0 when subpixel refine fell back)
   Vec2d velocity_left = Vec2d::Zero(), velocity_right = Vec2d::Zero();
   bool has_left_velocity = false, has_right_velocity = false;
+  double stereo_sigma_scale = 1.;  // Additional uncertainty from the right-eye match.
+  double RightSigmaScale() const { return obs_sigma_scale * stereo_sigma_scale; }
   bool LeftVelocityKnown() const { return has_left_velocity || !velocity_left.isZero(0); }
   bool RightVelocityKnown() const { return has_right_velocity || !velocity_right.isZero(0); }
 };

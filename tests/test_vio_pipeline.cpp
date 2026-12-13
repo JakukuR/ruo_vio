@@ -57,7 +57,8 @@ void EvalGroundTruth(double t, SE3d* t_w_b, Vec3d* vel_w, Vec3d* gyro_b, Vec3d* 
 }
 
 void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = false, bool td = false,
-                             double injected_delay = 0.0, bool check_yaw_gauge = false) {
+                             double injected_delay = 0.0, bool check_yaw_gauge = false,
+                             bool corrupt_stereo = false) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kDoubleSphere;
   rig.left.width = 640;
@@ -77,6 +78,8 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   BackendConfig be_cfg;
   be_cfg.enable_lm = enable_lm;
+  if (corrupt_stereo)
+    be_cfg.cauchy_scale_px = 2.;
   be_cfg.inverse_depth = hosted;
   be_cfg.fej = fej;
   be_cfg.estimate_td = td;
@@ -124,6 +127,11 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
       f.uv_left = uv0 + Vec2d(px_noise(rng), px_noise(rng));
       if (cam_r->Project(pc1, &uv1) && cam_r->InBounds(uv1, 10.0)) {
         f.uv_right = uv1 + Vec2d(px_noise(rng), px_noise(rng));
+        // Intermittent biased disparity on one eye, including some overconfident outliers.
+        if (corrupt_stereo && t > .3 && (i + int(std::lround(t * 10))) % 6 == 0) {
+          f.uv_right.x() += 4.;
+          f.stereo_sigma_scale = i % 3 ? 2. : 1.;
+        }
         f.has_right = true;
         ++flow.num_stereo_matches;
       }
@@ -240,6 +248,11 @@ TEST(VioPipelineTest, TrustRegionNonFlatSixDofConvergence) {
 
 TEST(VioPipelineTest, HostedWindowConvergence) {
   CheckNonFlatConvergence(true, true);
+}
+
+TEST(VioPipelineTest, RobustWindowHandlesIntermittentRightCameraOutliers) {
+  for (bool hosted : {false, true})
+    CheckNonFlatConvergence(true, hosted, hosted, false, 0., true, true);
 }
 
 TEST(VioPipelineTest, HostedFejTrajectoryFollowsTheInitialYawGauge) {

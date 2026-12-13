@@ -286,13 +286,14 @@ InitResult VioInitializer::TryMotionInitialize(const StereoRigConfig& rig,
           pa = s.accel_mps2;
           continue;
         }
-        pi.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - t_cur));
+        pi.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - t_cur), s.noise);
         t_cur = s.timestamp_ns;
         pg = s.gyro_radps;
         pa = s.accel_mps2;
       }
       if (curr_mf.timestamp_ns > t_cur) {
-        pi.Integrate(pg, pa, pg, pa, NsToSec(curr_mf.timestamp_ns - t_cur));
+        pi.Integrate(pg, pa, pg, pa, NsToSec(curr_mf.timestamp_ns - t_cur),
+                     curr_mf.imu_since_prev.back().noise);
       }
       preints.push_back(std::move(pi));
     }

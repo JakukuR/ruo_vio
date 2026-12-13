@@ -1,6 +1,6 @@
 # HF-Net 双目直接匹配与小滑窗 VIO
 
-> 下文的数据对应提交 `8f7a94c`。当前 EuRoC 配置已启用尖峰抑制、陷波与运动一致性检查。最新结果、局限和复现方法见[抗扰动实验](robust-vio.md)。
+> 下文的数据对应提交 `8f7a94c`。当前 EuRoC 配置已启用尖峰抑制、陷波与运动一致性检查。后续变更见[抗扰动实验](robust-vio.md)和[自适应视觉与惯性权重](adaptive-vio.md)。
 
 这套实现适用于有硬同步双目、IMU 和相机标定的设备。入口是 [hf_direct 配置](../config/euroc_hf_direct.yaml)。原有 `klt`、`hybrid`、`hfnet` 三种模式保留，已有设备配置不会自动切换。下文数据仅来自 x86 CPU 回放。
 

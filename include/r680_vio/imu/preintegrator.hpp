@@ -21,7 +21,7 @@ class ImuPreintegrator {
 
   // Midpoint integration over interval [t_k, t_k + dt_s].
   void Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, const Vec3d& gyro_1,
-                 const Vec3d& accel_1, double dt_s);
+                 const Vec3d& accel_1, double dt_s, ImuNoiseScale noise_scale = {});
 
   // Predict next state (t_w_b_j, v_w_j) from (t_w_b_i, v_w_i) using current preintegration.
   void PredictState(const SE3d& t_w_b_i, const Vec3d& v_w_i, const ImuBias& bias_i,

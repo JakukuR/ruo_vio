@@ -135,6 +135,62 @@ TEST(PreintegratorTest, ShockAndSaturationInflateCovarianceAndFlagShock) {
   EXPECT_TRUE(shocked.SqrtInformation().allFinite());
 }
 
+TEST(ImuConditionerTest, OnlineVarianceTracksResidualVibrationAndRecovers) {
+  ImuNoiseConfig cfg;
+  cfg.adaptive_noise_gain = 1.;
+  ImuConditioner filter(cfg);
+  auto step = [&](int i, double noise) {
+    const double ramp = .002 * i;
+    return filter.Process({i * 5000000LL, {ramp, noise, 0}, {0, ramp, 9.81 + 20. * noise}});
+  };
+  for (int i = 0; i < 100; ++i) {
+    auto out = step(i, 0.);
+    EXPECT_EQ(out.noise.gyro, 1.);
+    EXPECT_EQ(out.noise.accel, 1.);
+  }
+  EXPECT_EQ(filter.Stats().vibration_samples, 0u);
+  for (int i = 100; i < 300; ++i) {
+    const double vibration = .25 * std::sin(i * 2 * M_PI * .38);
+    auto out = step(i, vibration);
+    EXPECT_DOUBLE_EQ(out.gyro_radps.y(), vibration);
+    EXPECT_LE(out.noise.gyro, 4.);
+    EXPECT_LE(out.noise.accel, 100.);
+    if (i > 160) {
+      EXPECT_GT(out.noise.gyro, 1.);
+      EXPECT_GT(out.noise.accel, 1.);
+    }
+  }
+  EXPECT_GT(filter.Stats().vibration_samples, 120u);
+  for (int i = 300; i < 600; ++i)
+    step(i, 0.);
+  EXPECT_EQ(step(600, 0.).noise.gyro, 1.);
+  for (int i = 601; i < 700; ++i)
+    step(i, i % 2 ? .2 : -.2);
+  EXPECT_EQ(step(720, 0.).noise.accel, 1.);
+  EXPECT_EQ(filter.Stats().timing_resets, 1u);
+  filter.Reset();
+  EXPECT_EQ(filter.Stats().noise_updates, 0u);
+  cfg.adaptive_noise_gain = -1.;
+  EXPECT_THROW((void)ImuConditioner(cfg), std::invalid_argument);
+}
+
+TEST(ImuPreintegratorTest, AdaptiveNoiseChangesInformationButNotTheMean) {
+  ImuNoiseConfig cfg;
+  cfg.adaptive_noise_gain = 1.;
+  ImuPreintegrator quiet(cfg, {}), noisy(cfg, {});
+  const Vec3d gyro(.1, .2, .3), accel(.2, .1, 9.81);
+  for (int i = 0; i < 20; ++i) {
+    quiet.Integrate(gyro, accel, gyro, accel, .005);
+    noisy.Integrate(gyro, accel, gyro, accel, .005, {3., 20.});
+  }
+  EXPECT_EQ(quiet.DeltaP(), noisy.DeltaP());
+  EXPECT_EQ(quiet.DeltaV(), noisy.DeltaV());
+  EXPECT_TRUE(quiet.DeltaR().matrix().isApprox(noisy.DeltaR().matrix()));
+  EXPECT_GT(noisy.Covariance()(0, 0), 2.9 * quiet.Covariance()(0, 0));
+  EXPECT_GT(noisy.Covariance()(3, 3), 10. * quiet.Covariance()(3, 3));
+  EXPECT_LT(noisy.SqrtInformation().norm(), quiet.SqrtInformation().norm());
+}
+
 TEST(ImuConditionerTest, DefaultsAreTransparentAndBadRatesAreRejectedWhenEnabled) {
   ImuNoiseConfig cfg;
   ImuConditioner passthrough(cfg);

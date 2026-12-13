@@ -89,6 +89,13 @@ struct Patch {
 struct Peak {
   Vec2d uv = Vec2d::Zero();
   float score = -2;
+  float curvature = 0;
+  // The harmonic mean of the two peak curvatures approximates
+  // localization precision. A narrow ridge is weak along its long axis.
+  double ExcessVariance(double cycle_sq) const {
+    const double mismatch = std::max(0., 1. - score);
+    return std::min(4., 2. * cycle_sq + .2 * mismatch / std::max(.01f, curvature));
+  }
   void Consider(const Patch& p, const cv::Mat& im, int x, int y) {
     const float v = p.Score(im, x, y);
     if (v > score) {
@@ -119,6 +126,7 @@ struct Peak {
     const float det = xx * yy - xy * xy;
     if (xx <= 0 || yy <= 0 || det < 0.002f * (xx + yy))
       return false;
+    curvature = 2 * det / (xx + yy);
     Vec2d delta(.5 * (yy * (b - a) - xy * (d - c)) / det, .5 * (xx * (d - c) - xy * (b - a)) / det);
     if (delta.squaredNorm() > 1.44)
       return false;
@@ -133,13 +141,16 @@ struct Peak {
 };
 
 bool Consistent(const cv::Mat& source, const cv::Mat& target, const Vec2d& src, const Vec2d& dst,
-                double roll, double limit) {
+                double roll, double limit, double& cycle_sq) {
   Patch back;
   if (!back.Read(target, dst, roll))
     return false;
   Peak reverse;
   reverse.Search(back, source, src, 2);
-  return reverse.Refine(back, source) && (reverse.uv - src).squaredNorm() < limit * limit;
+  if (!reverse.Refine(back, source))
+    return false;
+  cycle_sq = (reverse.uv - src).squaredNorm();
+  return cycle_sq < limit * limit;
 }
 
 struct Track {
@@ -164,6 +175,8 @@ class HfDirect final : public IFeatureFrontend {
         flip_(t_rl_.rotationMatrix().topLeftCorner<2, 2>().trace() < 0),
         global_(c.loop_closure.enabled),
         focal_(c.rig.left.fx) {
+    if (!(cfg_.observation_noise_gain >= 0 && cfg_.observation_noise_gain <= 1))
+      throw std::invalid_argument("observation_noise_gain must be in [0, 1]");
     if (!backend_)
       throw std::runtime_error("hf_direct requires an HF-Net model");
     if (cfg_.max_features < 1 || cfg_.grid_cols <= 0 || cfg_.grid_rows <= 0 ||
@@ -334,7 +347,8 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, doubl
       return false;
   Vec3d xyz;
   Vec2d uv = RightPixel(best.uv);
-  if (!Consistent(left, right, f.uv_left, best.uv, 0, .65))
+  double cycle_sq;
+  if (!Consistent(left, right, f.uv_left, best.uv, 0, .65, cycle_sq))
     return false;
   if (probing || compensate) {
     Vec3d measured;
@@ -358,6 +372,10 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, doubl
     return false;
 
   f.uv_right = uv;
+  if (cfg_.observation_noise_gain > 0) {
+    const double excess = best.ExcessVariance(cycle_sq) + 2. * (check - uv).squaredNorm();
+    f.stereo_sigma_scale = std::sqrt(1. + cfg_.observation_noise_gain * excess);
+  }
   t.point = xyz;
   return true;
 }
@@ -627,8 +645,9 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
         continue;
       if (anchored)
         peak.uv = anchor.uv;
+      double cycle_sq;
       if (!left_->InBounds(peak.uv, kBorder) ||
-          !Consistent(previous_, left, t.f.uv_left, peak.uv, roll, .65))
+          !Consistent(previous_, left, t.f.uv_left, peak.uv, roll, .65, cycle_sq))
         continue;
       Track& u = next[i];
       u = t;
@@ -648,6 +667,11 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       f.uv_left = peak.uv;
       f.quality_score = peak.score;
       f.obs_sigma_scale = 1. + std::max(0., .94 - peak.score) * 3;
+      if (cfg_.observation_noise_gain > 0) {
+        const double excess = (anchored ? anchor : peak).ExcessVariance(cycle_sq);
+        f.obs_sigma_scale *= std::sqrt(1. + cfg_.observation_noise_gain * excess);
+      }
+      f.stereo_sigma_scale = 1.;
       f.velocity_left = (f.uv_left - t.f.uv_left) / dt;
       f.has_left_velocity = true;
       f.has_right_velocity = false;

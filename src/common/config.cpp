@@ -83,6 +83,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.imu.gyro_random_walk = imu["gyro_random_walk"].as<double>(cfg.imu.gyro_random_walk);
     cfg.imu.accel_random_walk = imu["accel_random_walk"].as<double>(cfg.imu.accel_random_walk);
     cfg.imu.reject_impulses = imu["reject_impulses"].as<bool>(false);
+    cfg.imu.adaptive_noise_gain = imu["adaptive_noise_gain"].as<double>(0.);
     cfg.imu.adaptive_notch = imu["adaptive_notch"].as<bool>(false);
     cfg.imu.max_angular_accel_radps2 =
         imu["max_angular_accel_radps2"].as<double>(cfg.imu.max_angular_accel_radps2);
@@ -111,6 +112,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     } else {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
+    cfg.frontend.observation_noise_gain = fe["observation_noise_gain"].as<double>(0.);
     cfg.frontend.motion_consistency = fe["motion_consistency"].as<bool>(false);
     cfg.frontend.direct_interval = fe["direct_interval"].as<int>(1);
     if (cfg.frontend.direct_interval < 1 || cfg.frontend.direct_interval > 10)
@@ -221,6 +223,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.td_min_track_age = be["td_min_track_age"].as<int>(3);
     cfg.backend.enable_lm = be["enable_lm"].as<bool>(cfg.backend.enable_lm);
     cfg.backend.max_gn_iterations = be["max_gn_iterations"].as<int>(cfg.backend.max_gn_iterations);
+    cfg.backend.cauchy_scale_px = be["cauchy_scale_px"].as<double>(0.);
     cfg.backend.huber_delta_px = be["huber_delta_px"].as<double>(cfg.backend.huber_delta_px);
     cfg.backend.pixel_noise_sigma =
         be["pixel_noise_sigma"].as<double>(cfg.backend.pixel_noise_sigma);

@@ -1,5 +1,7 @@
 # ruo_vio
 
+**自适应 VIO**　[五条正常序列、抗扰动回归与消融实验](docs/adaptive-vio.md) · [完整指标](docs/adaptive-vio-metrics.csv) · [独立计时](docs/adaptive-vio-timing.csv)
+
 **抗扰动实验**　[四条 EuRoC 序列与消融结果](docs/robust-vio.md) · [逐次数据](docs/robust-vio-metrics.csv) · [生成可复现的 IMU 与动态前景扰动](scripts/make_vio_stress.py)
 
 **无 KLT 入口**　[复现说明、实测与局限](docs/hf-direct.md) · [EuRoC 参数](config/euroc_hf_direct.yaml) · [直接匹配前端](src/frontend/hf_direct.cpp)

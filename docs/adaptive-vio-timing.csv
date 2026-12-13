@@ -1,0 +1,5 @@
+frontend,run,avg_frame_ms,frame_p50_ms,frame_p99_ms
+reference_direct,1,9.76517,7.51757,35.3776
+reference_direct,2,9.76632,7.52839,34.8646
+hf_direct,1,9.72003,7.66932,35.2423
+hf_direct,2,9.75135,7.71228,35.1017
