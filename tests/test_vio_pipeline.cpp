@@ -172,6 +172,8 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   // Run 25 stereo frames at 10 Hz (2.5 seconds -> 1.5 m forward + 0.375 m vertical climb)
   // with 200 Hz IMU samples, exercising window sliding & QR marginalization!
+  StageTrace trace;
+  int conditional_rows = 0;
   double max_shift = 0.;
   double max_pos_err = 0.0;
   double max_rot_err_deg = 0.0;
@@ -196,7 +198,14 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
     const TimestampNs ts_curr = static_cast<TimestampNs>(std::llround(t_curr * kSecToNs));
     const auto flow = observe_frame(t_curr, ts_curr);
-    const auto est = smoother.Update(flow, imus, std::nullopt);
+    const auto est = smoother.Update(flow, imus, std::nullopt, std::nullopt, false, {},
+                                     be_cfg.conditional_marginalization ? &trace : nullptr);
+    if (be_cfg.conditional_marginalization) {
+      EXPECT_EQ(trace.matches.size(), flow.features.size());
+      EXPECT_LE(trace.history.size(), static_cast<size_t>(be_cfg.window_size));
+      EXPECT_LE(trace.conditional_rows, 4 * trace.retained_tracks);
+      conditional_rows += trace.conditional_rows;
+    }
     ASSERT_TRUE(est.valid_output);
     const Vec3d shift = smoother.ConsumeLastGaugeShift();
     if (be_cfg.height_revision_gain || be_cfg.scale_revision_gain) {
@@ -240,6 +249,9 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   if (be_cfg.height_revision_gain || be_cfg.scale_revision_gain) {
     EXPECT_GT(max_shift, 1e-6);
+  }
+  if (be_cfg.conditional_marginalization) {
+    EXPECT_GT(conditional_rows, 0);
   }
   EXPECT_LT(max_pos_err, 0.06) << "Max 3D position error over 2.5s non-flat trajectory: "
                                << max_pos_err << " m";
@@ -684,7 +696,25 @@ TEST(VioPipelineTest, StationaryHoldDoesNotReuseAnAnchorAcrossMotion) {
   EXPECT_LT((held.t_w_b.inverse() * stopped.t_w_b).translation().norm(), 0.002);
 }
 
-TEST(VioPipelineTest, TimingUsesTheLastStereoExposureOfAStationaryAnchor) {
+TEST(VioPipelineTest, ConditionalMarginalizationPreservesGauge) {
+  BackendConfig cfg;
+  cfg.conditional_marginalization = true;
+  for (bool bearing : {false, true}) {
+    cfg.optimize_host_bearing = bearing;
+    CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+  }
+  cfg.inverse_depth = true;
+  cfg.optimize_host_bearing = false;
+  cfg.estimate_td = true;
+  EXPECT_THROW((SlidingWindowSmoother(cfg, StereoRigConfig{}, ImuNoiseConfig{})),
+               std::invalid_argument);
+  cfg.estimate_td = false;
+  StereoRigConfig rolling;
+  rolling.left.line_readout_time_s = 0.00001;
+  EXPECT_THROW((SlidingWindowSmoother(cfg, rolling, ImuNoiseConfig{})), std::invalid_argument);
+}
+
+void CheckStationaryAnchor(bool estimate_td) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kPinholeRadTan;
   rig.left.width = 640;
@@ -695,7 +725,10 @@ TEST(VioPipelineTest, TimingUsesTheLastStereoExposureOfAStationaryAnchor) {
   rig.right = rig.left;
   rig.t_b_c1.translation().x() = 0.12;
   BackendConfig backend;
-  backend.estimate_td = backend.fej = true;
+  backend.fej = true;
+  backend.inverse_depth = true;
+  backend.estimate_td = estimate_td;
+  backend.refresh_stationary_anchor = !estimate_td;
   SlidingWindowSmoother early(backend, rig, {}), recent(backend, rig, {});
   constexpr TimestampNs period = 50'000'000;
   // The first pair has an old disparity and a small common pixel displacement.
@@ -730,16 +763,27 @@ TEST(VioPipelineTest, TimingUsesTheLastStereoExposureOfAStationaryAnchor) {
       sample.accel_mps2 = Vec3d(k == 5 ? 2.0 : 0.0, 0, kGravityMagnitude);
       imu.push_back(sample);
     }
-    auto a = early.Update(observe(k, false), imu, std::nullopt);
+    StageTrace trace;
+    auto a = early.Update(observe(k, false), imu, std::nullopt, std::nullopt, false, {}, &trace);
     auto b = recent.Update(observe(k, false), imu, std::nullopt);
     ASSERT_TRUE(a.valid_output && b.valid_output);
     ASSERT_EQ(a.is_stationary, k < 5);
     ASSERT_EQ(b.is_stationary, k < 5);
     if (k == 5) {
+      EXPECT_EQ(trace.anchor_exposure_ns, 4 * period);
+      EXPECT_EQ(trace.anchor_ns, trace.anchor_exposure_ns);
       EXPECT_NEAR(a.td_correction_s, b.td_correction_s, 1e-8);
       EXPECT_LT((a.t_w_b.inverse() * b.t_w_b).log().norm(), 1e-7);
     }
   }
+}
+
+TEST(VioPipelineTest, TimingUsesTheLastStereoExposureOfAStationaryAnchor) {
+  CheckStationaryAnchor(true);
+}
+
+TEST(VioPipelineTest, FixedClockRefreshUsesTheLastStationaryExposure) {
+  CheckStationaryAnchor(false);
 }
 
 TEST(VioPipelineTest, MultiViewMonocularTriangulationTracksDistantScene) {

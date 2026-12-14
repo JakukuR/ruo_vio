@@ -112,6 +112,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     } else {
       throw std::runtime_error("Unsupported hfnet_stereo_mode: " + stereo_mode);
     }
+    cfg.frontend.symmetric_patch_refinement = fe["symmetric_patch_refinement"].as<bool>(false);
     cfg.frontend.patch_covariance = fe["patch_covariance"].as<bool>(false);
     cfg.frontend.observation_noise_gain = fe["observation_noise_gain"].as<double>(0.);
     cfg.frontend.direct_refine_gain = fe["direct_refine_gain"].as<double>(0.);
@@ -218,6 +219,8 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
         be["init_max_gyro_mean_radps"].as<double>(cfg.backend.init_max_gyro_mean_radps);
     cfg.backend.window_size = be["window_size"].as<int>(cfg.backend.window_size);
     cfg.backend.optimize_host_bearing = be["optimize_host_bearing"].as<bool>(false);
+    cfg.backend.conditional_marginalization = be["conditional_marginalization"].as<bool>(false);
+    cfg.backend.refresh_stationary_anchor = be["refresh_stationary_anchor"].as<bool>(false);
     cfg.backend.inverse_depth = be["inverse_depth"].as<bool>(false);
     cfg.backend.fej = be["fej"].as<bool>(false);
     cfg.backend.depth_uncertainty_gain = be["depth_uncertainty_gain"].as<double>(0.);

@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "r680_vio/backend/stage_trace.hpp"
 #include "r680_vio/common/camera_model.hpp"
 #include "r680_vio/common/config.hpp"
 #include "r680_vio/common/types.hpp"
@@ -48,11 +49,13 @@ class SlidingWindowSmoother {
     double mean_reproj_px = 0.0;
   };
 
-  [[nodiscard]] VioEstimate Update(
-      const OpticalFlowResult& flow, std::span<const ImuSample> imu_since_prev,
-      const std::optional<WheelSample>& wheel_sample,
-      const std::optional<EdgePoseFactor>& edge_factor = std::nullopt, bool defer_commit = false,
-      std::span<const LocalMapObservation> local_map_obs = {});
+  [[nodiscard]] VioEstimate Update(const OpticalFlowResult& flow,
+                                   std::span<const ImuSample> imu_since_prev,
+                                   const std::optional<WheelSample>& wheel_sample,
+                                   const std::optional<EdgePoseFactor>& edge_factor = std::nullopt,
+                                   bool defer_commit = false,
+                                   std::span<const LocalMapObservation> local_map_obs = {},
+                                   StageTrace* trace = nullptr);
 
   [[nodiscard]] std::vector<ActiveLandmarkSnapshot> ActiveLandmarkSnapshots() const;
   [[nodiscard]] bool HasActiveLandmark(FeatureId id) const;
@@ -63,7 +66,7 @@ class SlidingWindowSmoother {
   }
 
   // F3: Finalizes deferred marginalization and verifies post-marginalization prior health.
-  void CommitPendingFrame();
+  void CommitPendingFrame(StageTrace* trace = nullptr);
 
   // F3/F4: Discards the rejected frame by restoring the pre-solve snapshot (no marginalization),
   // retains IMU samples for continuity, and returns an IMU-propagated degraded estimate.
@@ -188,8 +191,8 @@ class SlidingWindowSmoother {
   void ApplyGravityPrior(bool from_motion);
   void ShiftGauge(const Vec3d& dp_gauge);
   Vec3d WindowRevision(std::span<const Vec3d> before) const;
-  void SolveWindow(Mat6d* latest_pose_cov);
-  void MarginalizeKeyframe(int marg_idx);
+  void SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace);
+  void MarginalizeKeyframe(int marg_idx, StageTrace* trace);
   void PruneDeadLandmarks();
 
   // Helper to assemble linearized normal equations (H, b) with Schur complement
@@ -225,13 +228,14 @@ class SlidingWindowSmoother {
   bool SetHost(Landmark& lm, const Vec3d& world, FrameId exclude, bool initial);
   Vec3d WorldPoint(const Landmark& lm, double td) const;
   double td_delta_ = 0.0, prior_td_ = 0.0;
-  void OptimizeLm();
+  void OptimizeLm(StageTrace* trace);
 
   // Assembles ONLY the Markov blanket factors touching window_[marg_idx] directly in
   // square-root Jacobian-residual form [J_m | J_r | e] (with per-landmark Householder QR
   // nullspace elimination, never forming H = J^T J) for true square-root QR marginalization.
   void BuildMarginalizationSquareRootSystem(int marg_idx, Eigen::MatrixXd* aug_out,
-                                            std::vector<FeatureId>* marginalized_landmarks) const;
+                                            std::vector<FeatureId>* marginalized_landmarks,
+                                            StageTrace* trace) const;
 
   BackendConfig backend_cfg_;
   StereoRigConfig rig_cfg_;

@@ -501,7 +501,9 @@ std::optional<SE3d> StereoInertialVio::TryRelocalizeFromLastKeyframe(const cv::M
   return t_w_b;
 }
 
-VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
+VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageTrace* trace) {
+  if (trace)
+    *trace = {};
   std::lock_guard<std::mutex> lock(mutex_);
 
   // Align hardware timestamp to exposure midpoint when per-frame exposure duration is supplied
@@ -1093,7 +1095,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
 
   // F3: Solve candidate with marginalization deferred until SafetyGuard approves.
   VioEstimate candidate = smoother_->Update(flow, imu_interval, wheel, edge_factor,
-                                            /*defer_commit=*/true, local_map_obs);
+                                            /*defer_commit=*/true, local_map_obs, trace);
   candidate.frontend_ms = flow.tracking_time_ms + edge_ms;
   candidate.recovered_tracks = flow.num_recovered_tracks;
   candidate.local_map_matches = static_cast<int>(local_map_obs.size());
@@ -1117,7 +1119,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame) {
       UpdateLocalMapCache(candidate.frame_id, candidate.t_w_b);
     }
     // F3: Commit & marginalize ONLY after SafetyGuard approves the solved state.
-    smoother_->CommitPendingFrame();
+    smoother_->CommitPendingFrame(trace);
     // F6: Absorb persistent |delta_td| > 1.5 ms into fixed camera-IMU offset and re-stamp IMU.
     const double absorbed_td = smoother_->ConsumeAbsorbedTd();
     if (std::abs(absorbed_td) > 1e-9) {

@@ -158,7 +158,7 @@ struct Peak {
   }
 
   // Fit a full 2-D quadratic (including the mixed derivative), rejecting ridges.
-  bool Refine(const Patch& p, const cv::Mat& im) {
+  bool Refine(const Patch& p, const cv::Mat& im, bool symmetric) {
     const int x = int(uv.x()), y = int(uv.y());
     if (x < kBorder || y < kBorder || x >= im.cols - kBorder || y >= im.rows - kBorder)
       return false;
@@ -180,18 +180,23 @@ struct Peak {
       score = fit;
       uv = trial;
     }
+    // A quadratic fit to integer samples can favor integer coordinates.
+    // Try one symmetric photometric step. Polish requires better measured
+    // correlation and rejects poorly constrained or excessively large steps.
+    if (symmetric)
+      Polish(p, im, 1.);
     return true;
   }
 };
 
 bool Consistent(const cv::Mat& source, const cv::Mat& target, const Vec2d& src, const Vec2d& dst,
-                double roll, double limit, double& cycle_sq) {
+                double roll, double limit, bool symmetric, double& cycle_sq) {
   Patch back;
   if (!back.Read(target, dst, roll))
     return false;
   Peak reverse;
   reverse.Search(back, source, src, 2);
-  if (!reverse.Refine(back, source))
+  if (!reverse.Refine(back, source, symmetric))
     return false;
   cycle_sq = (reverse.uv - src).squaredNorm();
   return cycle_sq < limit * limit;
@@ -222,6 +227,8 @@ class HfDirect final : public IFeatureFrontend {
     if (!(cfg_.direct_refine_gain >= 0 && cfg_.direct_refine_gain <= 1 &&
           cfg_.stereo_refine_gain >= 0 && cfg_.stereo_refine_gain <= 1))
       throw std::invalid_argument("Direct patch refinement gains must be in [0, 1]");
+    if (cfg_.symmetric_patch_refinement && (cfg_.direct_refine_gain || cfg_.stereo_refine_gain))
+      throw std::invalid_argument("Select either symmetric refinement or separate patch gains");
     if (!(cfg_.observation_noise_gain >= 0 && cfg_.observation_noise_gain <= 1))
       throw std::invalid_argument("observation_noise_gain must be in [0, 1]");
     if (!backend_)
@@ -340,7 +347,7 @@ bool HfDirect::MatchHostTemplate(const HostPatchTemplate& tmpl, const cv::Mat& l
   std::copy_n(tmpl.tmpl_zm.begin(), kPixels, host.zm.begin());
   Peak best;
   best.Search(host, left, *uv, int(std::ceil(std::min(6., limit))));
-  if (best.score < .60 || !best.Refine(host, left))
+  if (best.score < .60 || !best.Refine(host, left, cfg_.symmetric_patch_refinement))
     return false;
   best.Polish(host, left, cfg_.direct_refine_gain);
   if ((best.uv - *uv).squaredNorm() > limit * limit)
@@ -485,7 +492,7 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, Vec3d
     return false;
   Vec2d seed = best.uv;
   best.Search(p, right, seed, 1);
-  if (!best.Refine(p, right) || best.score < .81f)
+  if (!best.Refine(p, right, cfg_.symmetric_patch_refinement) || best.score < .81f)
     return false;
 
   for (int i = 0; i < count; i++)
@@ -504,7 +511,8 @@ bool HfDirect::Stereo(const cv::Mat& left, const cv::Mat& right, Track& t, Vec3d
       best.Polish(p, right, cfg_.stereo_refine_gain);
   }
   double cycle_sq;
-  if (!Consistent(left, right, f.uv_left, best.uv, 0, .65, cycle_sq))
+  if (!Consistent(left, right, f.uv_left, best.uv, 0, .65, cfg_.symmetric_patch_refinement,
+                  cycle_sq))
     return false;
   Vec2d uv = RightPixel(best.uv);
   if (probing || compensate) {
@@ -798,7 +806,8 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
           hit = false;
         }
       }
-      if (peak.score < (hit ? .56f : .74f) || !peak.Refine(patch, left) ||
+      if (peak.score < (hit ? .56f : .74f) ||
+          !peak.Refine(patch, left, cfg_.symmetric_patch_refinement) ||
           peak.score < (hit ? .72f : .87f))
         continue;
       if (hit && (peak.uv - pool.keypoints_px[j]).squaredNorm() > 25)
@@ -808,7 +817,8 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       Peak anchor;
       anchor.Search(t.host, left, peak.uv, 2);
       const bool anchored = std::abs(angle) < .16 && anchor.score > .75f &&
-                            anchor.Refine(t.host, left) && anchor.score > .85f;
+                            anchor.Refine(t.host, left, cfg_.symmetric_patch_refinement) &&
+                            anchor.score > .85f;
       if (anchored && (anchor.uv - peak.uv).squaredNorm() > 2.25)
         continue;
       if (anchored) {
@@ -821,7 +831,8 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       }
       double cycle_sq;
       if (!left_->InBounds(peak.uv, kBorder) ||
-          !Consistent(previous_, left, t.f.uv_left, peak.uv, roll, .65, cycle_sq))
+          !Consistent(previous_, left, t.f.uv_left, peak.uv, roll, .65,
+                      cfg_.symmetric_patch_refinement, cycle_sq))
         continue;
       Track& u = next[i];
       u = t;

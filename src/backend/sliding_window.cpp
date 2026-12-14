@@ -1,5 +1,6 @@
 #include "r680_vio/backend/sliding_window.hpp"
 
+#include "r680_vio/backend/track_qr.hpp"
 #include "r680_vio/common/patch_noise.hpp"
 
 #include <Eigen/Cholesky>
@@ -79,6 +80,12 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
   if (backend_cfg_.optimize_host_bearing &&
       (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td))
     throw std::invalid_argument("Free host bearing requires inverse depth and fixed time offset");
+  if (backend_cfg_.conditional_marginalization &&
+      (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td ||
+       rig_cfg_.left.line_readout_time_s > 0 || rig_cfg_.right.line_readout_time_s > 0))
+    throw std::invalid_argument(
+        "Conditional marginalization requires inverse depth, fixed timing "
+        "and global shutters");
   if (backend_cfg_.guard_longitudinal_revision &&
       (!backend_cfg_.inverse_depth || !(backend_cfg_.pixel_noise_sigma > 0.) ||
        !std::isfinite(backend_cfg_.pixel_noise_sigma)))
@@ -2037,7 +2044,7 @@ double SlidingWindowSmoother::ComputeTotalCost(double gate) const {
   return BuildLinearSystem(nullptr, nullptr, gate);
 }
 
-void SlidingWindowSmoother::OptimizeLm() {
+void SlidingWindowSmoother::OptimizeLm(StageTrace* trace) {
   struct StateSnapshot {
     SE3d pose;
     Vec3d velocity;
@@ -2057,6 +2064,8 @@ void SlidingWindowSmoother::OptimizeLm() {
     bool accepted = false;
     for (int attempt = 0; attempt < 8 && std::isfinite(damping); ++attempt) {
       std::vector<LandmarkStep> steps;
+      if (trace)
+        ++trace->attempts;
       const double old_cost = BuildLinearSystem(&hessian, &gradient, gate, &steps, damping);
       if (!std::isfinite(old_cost))
         return;
@@ -2177,6 +2186,8 @@ void SlidingWindowSmoother::OptimizeLm() {
             damping *= std::max(1.0 / 3.0, 1.0 - std::pow(2.0 * rho - 1.0, 3));
             growth = 2.0;
             accepted = true;
+            if (trace)
+              ++trace->accepted;
             if (delta.norm() < 1e-4 && max_landmark_step < 1e-4)
               return;
             break;
@@ -2227,7 +2238,7 @@ void SlidingWindowSmoother::ShiftGauge(const Vec3d& dp_gauge) {
   }
 }
 
-void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
+void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace) {
   const int n_kf = static_cast<int>(window_.size());
   const int state_size = n_kf * kStateDim + backend_cfg_.estimate_td;
 
@@ -2238,7 +2249,7 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov) {
   double lambda = 1e-4;
 
   if (backend_cfg_.enable_lm)
-    OptimizeLm();
+    OptimizeLm(trace);
   for (int iter = 0; !backend_cfg_.enable_lm && iter < backend_cfg_.max_gn_iterations; ++iter) {
     // Graduated outlier gating: keep a wide capture basin on early iterations (Huber loss bounds
     // gradient) so vision can recover from IMU drift after dark blackouts, then tighten to 15 px.
@@ -2447,8 +2458,8 @@ int SlidingWindowSmoother::SelectKeyframeToMarginalize() const {
 }
 
 void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
-    int marg_idx, Eigen::MatrixXd* aug_out,
-    std::vector<FeatureId>* marginalized_landmarks) const {
+    int marg_idx, Eigen::MatrixXd* aug_out, std::vector<FeatureId>* marginalized_landmarks,
+    StageTrace* trace) const {
   const int n_kf = static_cast<int>(window_.size());
   const int m = kStateDim;
   const int r = (n_kf - 1) * kStateDim + (backend_cfg_.estimate_td ? 1 : 0);
@@ -2774,8 +2785,9 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
     if (lm_it == landmarks_.end() || !lm_it->second.initialized || lm_it->second.marginalized) {
       continue;
     }
-    // Retained tracks stay entirely outside this prior. The removed
-    // measurement is dropped, never reused in the new host.
+    // A host change needs a different parameterization. Only split tracks
+    // whose host and surviving residuals are independent of the removed pose.
+    bool conditional = false;
     if (marg_idx == 0 && backend_cfg_.min_rehost_keyframes && CanKeepTrack(lm_it->second))
       continue;
     if (marg_idx > 0 && window_.back().observations.contains(fid)) {
@@ -2790,7 +2802,11 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
         }
       }
       if (rem_views >= 2) {
-        continue;
+        if (trace)
+          ++trace->retained_tracks;
+        if (!backend_cfg_.conditional_marginalization || lm_it->second.host == kf_m.id)
+          continue;
+        conditional = true;
       }
     }
     std::vector<ObsRef> obs_list;
@@ -2815,7 +2831,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
         continue;
       }
       const int host_win_idx = static_cast<int>(host_it - window_.begin());
-      const bool reserve_latest = ReserveLatestStereo(lm);
+      const bool reserve_latest = !conditional && ReserveLatestStereo(lm);
       const size_t count = window_.size() - static_cast<size_t>(reserve_latest);
       const Vec3d& first_ray =
           (backend_cfg_.min_rehost_keyframes || backend_cfg_.optimize_host_bearing) ? lm.ray_fej
@@ -2851,7 +2867,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
       const int local_td_col = backend_cfg_.estimate_td ? local_pose_cols : -1;
       const int local_cols = local_pose_cols + (backend_cfg_.estimate_td ? 1 : 0);
       Eigen::MatrixXd j_x = Eigen::MatrixXd::Zero(max_rows, local_cols);
-      int k_rows = 0;
+      int k_rows = 0, outgoing = -1, outgoing_rows = 0;
 
       for (size_t index = 0; index < count; ++index) {
         const auto& target = window_[index];
@@ -2948,6 +2964,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
           k_rows += 2;
         };
 
+        if (static_cast<int>(index) == marg_idx)
+          outgoing = k_rows;
         const auto& feature = found->second;
         const bool age_ok_for_td = feature.age >= backend_cfg_.td_min_track_age;
         add_cam(*cam_left_, rig_cfg_.left, extr, feature.uv_left, feature.velocity_left,
@@ -2958,33 +2976,21 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
                   feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
                   feature.RightSigmaScale(), feature.right_cov_px2);
         }
+        if (static_cast<int>(index) == marg_idx)
+          outgoing_rows = k_rows - outgoing;
       }
 
+      if (conditional &&
+          !detail::PrepareConditionalRows(j_point, j_x, e_l, k_rows, outgoing, outgoing_rows))
+        continue;
       if (k_rows >= 2) {
-        // Apply one reflection per observable landmark coordinate, also
-        // handling tracks with no depth parallax without a fake depth prior.
-        int rank = 0;
-        for (int col = 0; col < j_point.cols() && rank < k_rows; ++col) {
-          const int rows = k_rows - rank;
-          Eigen::VectorXd u = j_point.col(col).segment(rank, rows);
-          const double sigma = u.norm();
-          if (!(sigma > 1e-6))
-            continue;
-          u(0) += (u(0) >= 0.0) ? sigma : -sigma;
-          const double beta = 2.0 / u.squaredNorm();
-          for (int next = col + 1; next < j_point.cols(); ++next) {
-            auto v = j_point.col(next).segment(rank, rows);
-            v.noalias() -= (beta * u.dot(v)) * u;
-          }
-          auto j_sub = j_x.middleRows(rank, rows);
-          auto e_sub = e_l.segment(rank, rows);
-          const Eigen::RowVectorXd u_jx = u.transpose() * j_sub;
-          j_sub.noalias() -= (beta * u) * u_jx;
-          e_sub.noalias() -= (beta * u.dot(e_sub)) * u;
-          ++rank;
-        }
+        const int rank = detail::EliminateTrack(j_point, j_x, e_l, k_rows);
+        if (conditional && rank != j_point.cols())
+          continue;
         const int keep_rows = k_rows - rank;
         if (keep_rows > 0 && (rank > 0 || free_ray)) {
+          if (conditional && trace)
+            trace->conditional_rows += keep_rows;
           const int row0 = alloc_rows(keep_rows);
           for (size_t slot = 0; slot < touched_kfs.size(); ++slot) {
             const int dst_col = kf_col[static_cast<size_t>(touched_kfs[slot])];
@@ -2996,6 +3002,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
           aug.block(row0, col_e, keep_rows, 1) = e_l.segment(rank, keep_rows);
         }
       }
+      if (conditional)
+        continue;  // Surviving views and their landmark remain live.
       marginalized_landmarks->push_back(fid);
       continue;
     }
@@ -3112,7 +3120,7 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
   *aug_out = aug.topRows(cur_row);
 }
 
-void SlidingWindowSmoother::MarginalizeKeyframe(int marg_idx) {
+void SlidingWindowSmoother::MarginalizeKeyframe(int marg_idx, StageTrace* trace) {
   const int n_kf = static_cast<int>(window_.size());
   if (n_kf <= 1 || marg_idx < 0 || marg_idx >= n_kf) {
     return;
@@ -3121,7 +3129,7 @@ void SlidingWindowSmoother::MarginalizeKeyframe(int marg_idx) {
   // True Jacobian-domain square-root Householder QR marginalization (never forms H = J^T J).
   Eigen::MatrixXd aug;
   std::vector<FeatureId> marg_landmarks;
-  BuildMarginalizationSquareRootSystem(marg_idx, &aug, &marg_landmarks);
+  BuildMarginalizationSquareRootSystem(marg_idx, &aug, &marg_landmarks, trace);
 
   const int m = kStateDim;
   const int r = (n_kf - 1) * kStateDim + (backend_cfg_.estimate_td ? 1 : 0);
@@ -3405,7 +3413,7 @@ void SlidingWindowSmoother::ResetPriorToFrontAnchor() {
   prior_kf_ids_ = {window_.front().id};
 }
 
-void SlidingWindowSmoother::CommitPendingFrame() {
+void SlidingWindowSmoother::CommitPendingFrame(StageTrace* trace) {
   if (!has_pending_commit_) {
     return;
   }
@@ -3432,8 +3440,13 @@ void SlidingWindowSmoother::CommitPendingFrame() {
     last_was_non_kf_ = false;
     imu_since_last_kf_.clear();
     while (window_.size() > static_cast<size_t>(std::max(1, backend_cfg_.window_size))) {
-      MarginalizeKeyframe(SelectKeyframeToMarginalize());
+      const int index = SelectKeyframeToMarginalize();
+      if (trace)
+        trace->marginal_index = index;
+      MarginalizeKeyframe(index, trace);
       if (!IsPriorHealthy()) {
+        if (trace)
+          trace->reset_prior = true;
         ResetPriorToFrontAnchor();
       }
     }
@@ -3742,8 +3755,13 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
                                           const std::optional<WheelSample>& wheel_sample,
                                           const std::optional<EdgePoseFactor>& edge_factor,
                                           bool defer_commit,
-                                          std::span<const LocalMapObservation> local_map_obs) {
+                                          std::span<const LocalMapObservation> local_map_obs,
+                                          StageTrace* trace) {
   const auto t0 = std::chrono::steady_clock::now();
+  if (trace) {
+    *trace = {};
+    trace->matches = flow.features;
+  }
   VioEstimate est;
   est.timestamp_ns = flow.timestamp_ns;
   est.td_correction_s = td_delta_;
@@ -3827,7 +3845,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   if (curr_stationary && prev_kf_stationary && window_.size() == 1) {
     auto& anchor_kf = window_.back();
     anchor_kf.timestamp_ns = flow.timestamp_ns;
-    if (backend_cfg_.estimate_td && window_.size() == 1) {
+    if (backend_cfg_.estimate_td || backend_cfg_.refresh_stationary_anchor) {
       stationary_observations_ = flow.features;
       anchor_kf.velocity_reference_ns = flow.velocity_reference_ns;
     }
@@ -3929,12 +3947,32 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     curr.velocity_w = prev_kf.velocity_w;
   }
 
+  if (trace) {
+    trace->anchor_ns = prev_kf.timestamp_ns;
+    trace->anchor_exposure_ns = prev_kf.exposure_ns;
+    trace->anchor = prev_kf.t_w_b;
+    trace->anchor_velocity = prev_kf.velocity_w;
+    trace->anchor_bias = prev_kf.bias;
+    trace->predicted = curr.t_w_b;
+    for (const auto& kf : window_)
+      trace->history.push_back({kf.timestamp_ns, kf.t_w_b, kf.t_w_b});
+  }
   window_.push_back(std::move(curr));
   if (backend_cfg_.estimate_td)
     CompleteObservationVelocities();
   RejectImuInconsistentDynamicObservations();
   ReanchorLatestPoseWithPnP();
+  if (trace) {
+    trace->seed = window_.back().t_w_b;
+    for (const auto& f : flow.features)
+      trace->carried_points += HasActiveLandmark(f.id);
+  }
   TriangulateNewLandmarks(window_.back());
+  if (trace) {
+    for (const auto& f : flow.features)
+      trace->initialized_points += HasActiveLandmark(f.id);
+    trace->initialized_points -= trace->carried_points;
+  }
 
   // Update visual-drought streak AFTER PnP recovery so the first recovery frames emerging from a
   // dark tunnel or white flash retain blackout-recovery permission.
@@ -3957,7 +3995,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
       before.push_back(window_[i].t_w_b.translation());
   }
   Mat6d pose_cov = Mat6d::Identity() * 1e-4;
-  SolveWindow(&pose_cov);
+  SolveWindow(&pose_cov, trace);
 
   // F8: Post-solve chi-squared gating on DT edge factor; drop outlier edge factor and re-solve.
   double edge_chi2 = -1.0;
@@ -3965,8 +4003,13 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     edge_chi2 = EvaluateLatestEdgeChi2();
     if (edge_chi2 > edge_chi2_gate_) {
       window_.back().edge_factor_from_prev.valid = false;
-      SolveWindow(&pose_cov);
+      SolveWindow(&pose_cov, trace);
     }
+  }
+  if (trace) {
+    trace->solved = window_.back().t_w_b;
+    for (size_t i = 0; i < trace->history.size(); ++i)
+      trace->history[i].after = window_[i].t_w_b;
   }
   // Use only the final solution, even if the edge factor triggered a second solve.
   // The reported covariance remains conditional on the local LM gauge.
@@ -4030,7 +4073,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   has_pending_commit_ = true;
   pending_is_kf_ = is_kf;
   if (!defer_commit) {
-    CommitPendingFrame();
+    CommitPendingFrame(trace);
   }
 
   const auto t1 = std::chrono::steady_clock::now();

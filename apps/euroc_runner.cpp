@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "r680_vio/vio_system.hpp"
+#include "stage_writer.hpp"
 
 namespace {
 
@@ -187,12 +188,14 @@ int main(int argc, char** argv) try {
   if (argc < 4) {
     std::cerr << "Usage: " << argv[0]
               << " <config.yaml> <euroc_mav0_dir> <output_tum.txt>"
-                 " [--frontend klt|hfnet|hybrid|hf_direct] [--hybrid-interval <N>] [--hfnet-stereo klt|dual]"
+                 " [--frontend klt|hfnet|hybrid|hf_direct] [--hybrid-interval <N>] [--hfnet-stereo "
+                 "klt|dual]"
                  " [--no-hfnet-refine] [--hfnet-threads <N>] [--hfnet-size <WxH>]"
                  " [--hfnet-search-radius <px>] [--start-frame <N>] [--inject-bad-frame <N>]"
                  " [--light-stress] [--edge-mode off|adaptive|always] [--no-imu]"
                  " [--enable-hybrid] [--enable-loop] [--hfnet-model <path>] [--out-loop-tum "
-                 "<path>] [--out-imu-tum <100hz.tum>] [--out-velocity <csv>] [--enable-lm] [--inverse-depth] [--fej] "
+                 "<path>] [--out-imu-tum <100hz.tum>] [--stage-trace <prefix>] [--out-velocity "
+                 "<csv>] [--enable-lm] [--inverse-depth] [--fej] "
                  "[--estimate-td | --hold-td-at-nominal] [--dt-covariance] [--diag]\n";
     return 2;
   }
@@ -202,6 +205,7 @@ int main(int argc, char** argv) try {
   const std::string out_path = argv[3];
   std::string out_loop_path;
   std::string out_map_path;
+  std::string stage_prefix;
   std::string velocity_path;
   std::string imu_tum_path;
   bool light_stress = false;
@@ -310,6 +314,8 @@ int main(int argc, char** argv) try {
       out_map_path = argv[++i];
     } else if (arg == "--out-imu-tum" && i + 1 < argc) {
       imu_tum_path = argv[++i];
+    } else if (arg == "--stage-trace" && i + 1 < argc) {
+      stage_prefix = argv[++i];
     } else if (arg == "--out-velocity" && i + 1 < argc) {
       velocity_path = argv[++i];
     } else if (arg == "--edge-mode" && i + 1 < argc) {
@@ -336,6 +342,10 @@ int main(int argc, char** argv) try {
     cv::setRNGSeed(rng_seed);
   }
   r680_vio::StereoInertialVio vio(config);
+  r680_vio::StageWriter stages(stage_prefix);
+  std::optional<r680_vio::StageTrace> trace;
+  if (!stage_prefix.empty())
+    trace.emplace();
   std::ofstream tum(out_path);
   std::ofstream map_tum;
   if (!out_map_path.empty()) {
@@ -460,7 +470,7 @@ int main(int argc, char** argv) try {
     }
 
     const auto start = std::chrono::steady_clock::now();
-    const auto est = vio.PushStereo(frame);
+    const auto est = vio.PushStereo(frame, trace ? &*trace : nullptr);
     if (init_latency_s < 0.0 && vio.IsInitialized()) {
       init_latency_s = r680_vio::NsToSec(c0.ts_ns - first_frame_ts_ns);
     }
@@ -474,6 +484,8 @@ int main(int argc, char** argv) try {
       final_td_correction = est.td_correction_s;
     const double frame_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (trace)
+      stages.Write(est, *trace);
     total_frame_ms += frame_ms;
     frame_ms_samples.push_back(frame_ms);
     fe_ms_samples.push_back(est.frontend_ms);

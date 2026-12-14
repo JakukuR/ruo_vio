@@ -52,7 +52,7 @@ class StereoInertialVio {
   void PushWheel(const WheelSample& sample);
 
   // Processes a synchronized monochrome stereo frame and returns the guarded estimate.
-  [[nodiscard]] VioEstimate PushStereo(const StereoFrame& frame);
+  [[nodiscard]] VioEstimate PushStereo(const StereoFrame& frame, StageTrace* trace = nullptr);
 
   // Waits for any queued background loop-closure & g2o Pose Graph jobs to finish.
   void FlushLoopClosure();

@@ -463,6 +463,12 @@ TEST(HfNetFrontendTest, SubpixelDirectStereoWithExposureChange) {
   EXPECT_LT(refined, .85 * baseline);
   // Large disparities keep the original fit.
   EXPECT_DOUBLE_EQ(disparity_rmse(.5, 16.), disparity_rmse(0., 16.));
+  const double near = disparity_rmse(0., 16.);
+  c.frontend.symmetric_patch_refinement = true;
+  EXPECT_LT(disparity_rmse(0., 9.), baseline);
+  EXPECT_LT(disparity_rmse(0., 16.), near);
+  c.frontend.direct_refine_gain = .5;
+  EXPECT_THROW(MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>()), std::invalid_argument);
 }
 
 TEST(HfNetFrontendTest, NoisyRightImageOnlyAttenuatesStereoMeasurement) {
