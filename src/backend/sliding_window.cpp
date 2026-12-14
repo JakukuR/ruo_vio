@@ -694,9 +694,65 @@ void SlidingWindowSmoother::EliminatePoint(FeatureId fid, const Vec3d& origin, c
     steps->push_back({fid, origin, h_ll_inv, b_l, std::move(pose_blocks), {}});
 }
 
+// One LM iteration, fixed gate and linearization point. Damping changes
+// the scalar depth curvature, so a rejected step cannot reuse the reduced
+// system directly. Replay the same row order, including same-frame stereo
+// contributions, to avoid roundoff changes in subsequent LM decisions.
+struct SlidingWindowSmoother::RetryCache {
+  using Jacobian = Eigen::Matrix<double, 2, 6>;
+  struct Row {
+    int host, target;
+    double weight, depth_energy;
+    Vec2d error;
+    Jacobian jh, jt;
+  };
+  std::vector<Row> rows;
+  std::vector<size_t> ends;
+  Eigen::MatrixXd initial_h;
+  Eigen::VectorXd initial_b;
+
+  void Begin(const Eigen::MatrixXd& h, const Eigen::VectorXd& b) {
+    initial_h = h;
+    initial_b = b;
+    rows.clear();
+    ends.clear();
+  }
+
+  void Reduce(double damping, std::vector<LandmarkStep>& steps, Eigen::MatrixXd& hessian,
+              Eigen::VectorXd& gradient) const {
+    Eigen::MatrixXd h = initial_h;
+    gradient = initial_b;
+    size_t index = 0;
+    for (size_t point = 0; point < steps.size(); ++point) {
+      auto& step = steps[point];
+      double curvature = 1.e-9 + damping;
+      while (index < ends[point]) {
+        const auto& r = rows[index++];
+        h.block<6, 6>(r.host, r.host) += r.weight * r.jh.transpose() * r.jh;
+        gradient.segment<6>(r.host) += r.weight * r.jh.transpose() * r.error;
+        const Mat6d off = r.weight * r.jh.transpose() * r.jt;
+        h.block<6, 6>(r.target, r.target) += r.weight * r.jt.transpose() * r.jt;
+        h.block<6, 6>(r.host, r.target) += off;
+        h.block<6, 6>(r.target, r.host) += off.transpose();
+        gradient.segment<6>(r.target) += r.weight * r.jt.transpose() * r.error;
+        curvature += r.depth_energy;
+      }
+      const double inverse = 1.0 / curvature;
+      step.inverse = Mat3d::Identity() * inverse;
+      const auto& cross = step.scalar_cross;
+      gradient -= cross * (inverse * step.gradient.x());
+      for (int col = 0; col < cross.size(); ++col)
+        if (cross[col] != 0)
+          h.col(col) -= cross * (inverse * cross[col]);
+    }
+    hessian = 0.5 * (h + h.transpose());
+  }
+};
+
+
 double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eigen::MatrixXd* h,
                                            Eigen::VectorXd* b, std::vector<LandmarkStep>* steps,
-                                           double damping, bool reserve_latest) const {
+                                           double damping, bool reserve_latest, RetryCache* cache) const {
   const auto host_it = std::find_if(window_.begin(), window_.end(),
                                     [&](const auto& state) { return state.id == lm.host; });
   if (host_it == window_.end())
@@ -782,6 +838,9 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       const Vec2d depth =
           proj * rot * ((host_pose * extr).translation() - target_cam_j.translation());
       const double weight = loss.Weight(norm) * obs_invvar;
+      if (cache)
+        cache->rows.push_back({host_offset, rp_j.idx_a * kStateDim, weight,
+                               weight * depth.squaredNorm(), error, jhost, jtarget});
 
       // Parameters (bearing_x, bearing_y, rho). The host's own left
       // observation now constrains the same ray as every other view.
@@ -877,6 +936,8 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     EliminatePoint(lm.id, Vec3d(lm.ray.x(), lm.ray.y(), lm.rho), h_ll, b_l, std::move(blocks), *h,
                    *b, steps);
   } else if (h) {
+    if (cache)
+      cache->ends.push_back(cache->rows.size());
     const double inverse = 1.0 / curvature;
     *b -= cross * (inverse * gradient);
     for (int col = 0; col < size; ++col)
@@ -1481,7 +1542,7 @@ bool SlidingWindowSmoother::DetectStationary(const OpticalFlowResult& flow,
 double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::VectorXd* b_out,
                                                 double outlier_gate_px,
                                                 std::vector<LandmarkStep>* steps,
-                                                double landmark_damping) const {
+                                                double landmark_damping, RetryCache* cache) const {
   const bool linearize = h_out != nullptr;
   const bool evaluate = steps != nullptr || !linearize;
   double cost = 0.0;
@@ -1601,7 +1662,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
           pre.EvaluateResidual(kf_i.t_w_b, kf_i.velocity_w, kf_i.bias, kf_j.t_w_b, kf_j.velocity_w,
                                gravity_w_, linearize ? &j_i : nullptr, linearize ? &j_j : nullptr);
 
-      if (backend_cfg_.fej && (kf_i.frozen || kf_j.frozen)) {
+      if (linearize && backend_cfg_.fej && (kf_i.frozen || kf_j.frozen)) {
         (void)pre.EvaluateResidual(kf_i.PoseJac(), kf_i.VelocityJac(), kf_i.BiasJac(),
                                    kf_j.PoseJac(), kf_j.VelocityJac(), gravity_w_, &j_i, &j_j);
       }
@@ -1860,6 +1921,8 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
     }
   }
 
+  if (cache)
+    cache->Begin(h, b);
   // 4. Stereo visual reprojection factors with per-landmark Schur complement elimination.
   struct ObsRef {
     int kf_idx = 0;
@@ -1892,7 +1955,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
 
     if (backend_cfg_.inverse_depth) {
       cost += HostedFactor(landmarks_.at(fid), outlier_gate_px, linearize ? &h : nullptr, &b, steps,
-                           landmark_damping);
+                           landmark_damping, false, cache);
       continue;
     }
     const Vec3d& p_w = landmarks_.at(fid).p_w;
@@ -2046,7 +2109,14 @@ double SlidingWindowSmoother::ComputeTotalCost(double gate) const {
   return BuildLinearSystem(nullptr, nullptr, gate);
 }
 
-void SlidingWindowSmoother::OptimizeLm(StageTrace* trace) {
+void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
+  RetryCache storage;
+  RetryCache* cache = reuse && backend_cfg_.inverse_depth && !backend_cfg_.optimize_host_bearing &&
+                              !backend_cfg_.estimate_td && rig_cfg_.left.line_readout_time_s == 0 &&
+                              rig_cfg_.right.line_readout_time_s == 0 && !window_.empty() &&
+                              window_.back().local_map_obs.empty()
+                          ? &storage
+                          : nullptr;
   struct StateSnapshot {
     SE3d pose;
     Vec3d velocity;
@@ -2064,11 +2134,19 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace) {
       saved.push_back({state.t_w_b, state.velocity_w, state.bias});
     const double saved_td = td_delta_;
     bool accepted = false;
+    std::vector<LandmarkStep> steps;
+    double old_cost = 0.0;
     for (int attempt = 0; attempt < 8 && std::isfinite(damping); ++attempt) {
-      std::vector<LandmarkStep> steps;
       if (trace)
         ++trace->attempts;
-      const double old_cost = BuildLinearSystem(&hessian, &gradient, gate, &steps, damping);
+      if (attempt && cache) {
+        cache->Reduce(damping, steps, hessian, gradient);
+        if (trace)
+          ++trace->reused_linearizations;
+      } else {
+        steps.clear();
+        old_cost = BuildLinearSystem(&hessian, &gradient, gate, &steps, damping, cache);
+      }
       if (!std::isfinite(old_cost))
         return;
       double eliminated_gain = 0.0;
@@ -2240,7 +2318,7 @@ void SlidingWindowSmoother::ShiftGauge(const Vec3d& dp_gauge) {
   }
 }
 
-void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace) {
+void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse) {
   const int n_kf = static_cast<int>(window_.size());
   const int state_size = n_kf * kStateDim + backend_cfg_.estimate_td;
 
@@ -2251,7 +2329,7 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trac
   double lambda = 1e-4;
 
   if (backend_cfg_.enable_lm)
-    OptimizeLm(trace);
+    OptimizeLm(trace, reuse);
   for (int iter = 0; !backend_cfg_.enable_lm && iter < backend_cfg_.max_gn_iterations; ++iter) {
     // Graduated outlier gating: keep a wide capture basin on early iterations (Huber loss bounds
     // gradient) so vision can recover from IMU drift after dark blackouts, then tighten to 15 px.

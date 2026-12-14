@@ -1,0 +1,5 @@
+sequence,variant,case,source,frames,valid,lost,init_s,recoveries,mean_recovery_s,reloc_entries,gyro_repairs,accel_repairs,notch_samples,imu_timing_resets,motion_rejections,inertial_restarts,segments,avg_tracked,avg_track_len,stereo_rate,stereo_epi_px,avg_frontend_ms,avg_backend_ms,avg_frame_ms,frame_p50_ms,frame_p99_ms
+V1_03_difficult,soloBase,normal,replay,2149,2139,0,0.5,0,0,0,0,0,1952,0,0,0,1,88.0158,12.506,0.660125,0.11162,5.20957,3.61276,9.83495,7.63671,35.2902
+V1_03_difficult,soloFast,normal,replay,2149,2139,0,0.5,0,0,0,0,0,1952,0,0,0,1,88.0158,12.506,0.660125,0.11162,5.2713,3.13746,9.4291,6.12183,35.179
+V2_03_difficult,soloBase,normal,replay,1921,1859,0,3.15,0,0,0,0,0,0,0,0,0,1,88.6965,11.3537,0.600519,0.185358,6.62849,3.49936,12.1269,8.85331,37.68
+V2_03_difficult,soloFast,normal,replay,1921,1859,0,3.15,0,0,0,0,0,0,0,0,0,1,88.6965,11.3537,0.600519,0.185358,6.62296,3.03566,11.6568,6.82911,36.7103

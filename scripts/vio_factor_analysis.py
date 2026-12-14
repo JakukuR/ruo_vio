@@ -146,7 +146,7 @@ class Replay:
             motion_dv_mm_s=magnitude(q[j].apply(dv) - gt_dv),
         )
 
-    def probes(self):
+    def probe_solutions(self):
         f, q, p, state = self.f, self.q, self.p, self.state
         indices = np.array(list(self.index.values()))
         valid = np.zeros(len(f["ns"]), dtype=bool)
@@ -196,6 +196,8 @@ class Replay:
                 tilt=(fixed * a * q[j].inv()).as_rotvec()[:, :2],
                 speed=velocity_error,
                 anchor=old,
+                revised=ref.apply(revised) - state[j, :3],
+                in_anchor=ref.apply(endpoint) - state[i, :3],
                 pred=pre,
                 dimu=du,
                 carry=da,
@@ -226,13 +228,17 @@ class Replay:
             and same((control["anchor_rot"].inv() * quat(self.h, "a")[k]).magnitude(), 0.0)
         ):
             raise ValueError("Shadow pose differs from the live solution")
-        rows = []
         for name, trial in [("control", control)] + [(k, solve(t)) for k, t in tables.items()]:
             if trial is None:
                 continue
             ix = np.searchsorted(indices, trial["i"])
             if name != "no_edge" and len(ix) != len(indices):
                 raise ValueError(f"Incomplete {name} trial set")
+            yield name, trial, control, ix
+
+    def probes(self):
+        rows = []
+        for name, trial, control, ix in self.probe_solutions():
             row = dict(trial=name, intervals=len(ix), no_step=int(sum(trial["accepted"] == 0)))
             for key in (
                 "position",

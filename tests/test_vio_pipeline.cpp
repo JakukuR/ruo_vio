@@ -176,6 +176,7 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
   StageTrace trace;
   trace.probe_factors = be_cfg.coupled_static_prior;
   int probe_count = 0;
+  int retries = 0;
   int conditional_rows = 0;
   double max_shift = 0.;
   double max_pos_err = 0.0;
@@ -205,7 +206,14 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
         flow, imus, std::nullopt, std::nullopt, false, {},
         (be_cfg.conditional_marginalization || trace.probe_factors) ? &trace : nullptr);
     if (be_cfg.coupled_static_prior && est.is_keyframe && !est.is_stationary) {
-      ASSERT_GE(trace.trials.size(), 4u);
+      for (std::string_view name : {"latest_left", "history_left", "left_only", "live_depth",
+                                    "free_ray", "no_velocity_prior", "center_prior"}) {
+        const auto item = std::find_if(trace.trials.begin(), trace.trials.end(),
+                                       [&](const auto& sample) { return name == sample.name; });
+        ASSERT_NE(item, trace.trials.end()) << name;
+        EXPECT_TRUE(item->velocity.allFinite());
+        EXPECT_TRUE(item->anchor_velocity.allFinite());
+      }
       const auto& trial = trace.trials.front();
       EXPECT_STREQ(trial.name, "control");
       EXPECT_LT((trial.current.inverse() * trace.solved).log().norm(), 1e-9);
@@ -220,6 +228,8 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
                  trial.velocity)
                     .norm(),
                 1e-9);
+      EXPECT_LE(trace.reused_linearizations, trace.attempts - trace.accepted);
+      retries += trace.reused_linearizations;
       ++probe_count;
     }
     if (be_cfg.conditional_marginalization) {
@@ -274,6 +284,7 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
   }
   if (be_cfg.coupled_static_prior) {
     EXPECT_GT(probe_count, 0);
+    EXPECT_GT(retries, 0);
   }
   if (be_cfg.conditional_marginalization) {
     EXPECT_GT(conditional_rows, 0);

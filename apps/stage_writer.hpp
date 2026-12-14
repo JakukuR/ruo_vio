@@ -38,7 +38,7 @@ class StageWriter {
     for (auto key : {"av", "abg", "aba", "v", "bg", "ba", "pred_v"})
       for (auto axis : {"x", "y", "z"})
         frames_ << ',' << key << '_' << axis;
-    frames_ << '\n';
+    frames_ << ",reused_linearizations\n";
     history_ << std::setprecision(16)
              << "ns,knot_ns,bx,by,bz,bqx,bqy,bqz,bqw,ax,ay,az,aqx,aqy,aqz,aqw\n";
     matches_ << std::setprecision(10) << "ns,id,age,x,y,stereo,u,v,scale,stereo_scale\n";
@@ -57,7 +57,7 @@ class StageWriter {
     for (const auto* v : {&t.anchor_velocity, &t.anchor_bias.gyro, &t.anchor_bias.accel,
                           &e.velocity_w, &e.bias.gyro, &e.bias.accel, &t.predicted_velocity})
       Vector(frames_, *v);
-    frames_ << '\n';
+    frames_ << ',' << t.reused_linearizations << '\n';
     for (const auto& trial : t.trials) {
       trials_ << e.timestamp_ns << ',' << trial.name << ',' << trial.accepted;
       Pose(trials_, trial.anchor);

@@ -191,7 +191,7 @@ class SlidingWindowSmoother {
   void ApplyGravityPrior(bool from_motion);
   void ShiftGauge(const Vec3d& dp_gauge);
   Vec3d WindowRevision(std::span<const Vec3d> before) const;
-  void SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace);
+  void SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse = true);
   void MarginalizeKeyframe(int marg_idx, StageTrace* trace);
   void PruneDeadLandmarks();
 
@@ -213,14 +213,16 @@ class SlidingWindowSmoother {
                              const Vec3d& b_l, std::vector<PoseCrossBlock> pose_blocks,
                              Eigen::MatrixXd& h, Eigen::VectorXd& b,
                              std::vector<LandmarkStep>* steps);
+  struct RetryCache;
   double BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::VectorXd* b_out,
                            double outlier_gate_px = 15.0,
                            std::vector<LandmarkStep>* steps = nullptr,
-                           double landmark_damping = 0.0) const;
+                           double landmark_damping = 0.0, RetryCache* cache = nullptr) const;
   double ComputeTotalCost(double outlier_gate_px) const;
   bool ReserveLatestStereo(const Landmark& landmark) const;
   double HostedFactor(const Landmark& lm, double gate, Eigen::MatrixXd* h, Eigen::VectorXd* b,
-                      std::vector<LandmarkStep>* steps, double damping, bool reserve_latest = false) const;
+                      std::vector<LandmarkStep>* steps, double damping, bool reserve_latest = false,
+                      RetryCache* cache = nullptr) const;
   Vec3d InitialHostBearing(FeatureId id, const SE3d& host_camera, const Vec3d& local,
                            bool correct_time) const;
   void CompleteObservationVelocities();
@@ -228,7 +230,7 @@ class SlidingWindowSmoother {
   bool SetHost(Landmark& lm, const Vec3d& world, FrameId exclude, bool initial);
   Vec3d WorldPoint(const Landmark& lm, double td) const;
   double td_delta_ = 0.0, prior_td_ = 0.0;
-  void OptimizeLm(StageTrace* trace);
+  void OptimizeLm(StageTrace* trace, bool reuse);
 
   // Assembles ONLY the Markov blanket factors touching window_[marg_idx] directly in
   // square-root Jacobian-residual form [J_m | J_r | e] (with per-landmark Householder QR

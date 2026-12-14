@@ -1,0 +1,6 @@
+sequence,frames,attempts,accepted,reused,affected_frames,frames_history_tum_exact,light_exact,black_exact,timing_motion_tum_exact
+MH_05_difficult,2273,14648,6962,6946,941,True,True,True,True
+V1_01_easy,2912,17122,9287,6972,971,True,True,True,True
+V1_03_difficult,2149,12318,6708,4997,694,True,True,True,True
+V2_02_medium,2348,13729,7846,5242,723,True,True,True,True
+V2_03_difficult,1921,11213,6278,4422,600,True,True,True,True

@@ -2,6 +2,7 @@
 #include <Eigen/QR>
 #include <random>
 
+#include "r680_vio/backend/prior_probe.hpp"
 #include "r680_vio/backend/track_qr.hpp"
 
 namespace r680_vio::detail {
@@ -11,6 +12,20 @@ Eigen::MatrixXd ReducedGram(const Eigen::MatrixXd& data, int dim) {
   const Eigen::MatrixXd rhs = data.rightCols(data.cols() - dim);
   const Eigen::MatrixXd error = rhs - point * point.colPivHouseholderQr().solve(rhs);
   return error.transpose() * error;
+}
+
+TEST(TrackQR, RemovingVelocityFromPriorRetainsOnlyIndependentInformation) {
+  // Rows measure x + v, 2x - v and 3y. Minimizing over v leaves
+  // 0.5*(3x - 4)^2 + (3y + 2)^2, including when a redundant column is present.
+  Eigen::MatrixXd j(3, 4);
+  j << 1, 1, 0, 2, 2, -1, 0, -2, 0, 0, 3, 0;
+  Eigen::VectorXd e(3);
+  e << -1, -3, 2;
+  MarginalizeColumns(j, e, {1, 3});
+  for (const double x : {-2., 0., 5.}) {
+    const Eigen::Vector4d state(x, 100., .5, -12.);
+    EXPECT_NEAR((j * state + e).squaredNorm(), .5 * std::pow(3. * x - 4., 2) + 12.25, 1e-10);
+  }
 }
 
 TEST(TrackQR, PreservesFullCostWithoutDuplicatingSurvivingMeasurements) {

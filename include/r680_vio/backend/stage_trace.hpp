@@ -33,6 +33,7 @@ struct StageTrace {
   ImuBias anchor_bias;
   std::vector<Knot> history;
   std::vector<TrackedFeature> matches;
+  int reused_linearizations = 0;
   int attempts = 0, accepted = 0, marginal_index = -1;
   int initialized_points = 0, carried_points = 0;
   int retained_tracks = 0, conditional_rows = 0;
