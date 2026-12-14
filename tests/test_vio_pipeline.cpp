@@ -204,7 +204,13 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
     const auto flow = observe_frame(t_curr, ts_curr);
     const auto est = smoother.Update(
         flow, imus, std::nullopt, std::nullopt, false, {},
-        (be_cfg.conditional_marginalization || trace.probe_factors) ? &trace : nullptr);
+        (be_cfg.conditional_marginalization || trace.probe_factors || be_cfg.max_lm_trials)
+            ? &trace
+            : nullptr);
+    if (be_cfg.max_lm_trials) {
+      EXPECT_GT(trace.attempts, 0);
+      EXPECT_LE(trace.attempts, be_cfg.max_lm_trials);
+    }
     if (be_cfg.coupled_static_prior && est.is_keyframe && !est.is_stationary) {
       for (std::string_view name : {"latest_left", "history_left", "left_only", "live_depth",
                                     "free_ray", "no_velocity_prior", "center_prior"}) {
@@ -689,6 +695,67 @@ TEST(VioPipelineTest, ContinuingStereoTracksConstrainMotionAfterOldestFrameLeave
   EXPECT_GT(smoother.LatestPose().translation().x() - start, 0.05);
 }
 
+TEST(VioPipelineTest, BoundedLmCountsRejectedStepsAndTracksNonFlatMotion) {
+  BackendConfig cfg;
+  cfg.max_lm_trials = 3;
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+}
+
+TEST(VioPipelineTest, ConfirmedRestKeepsPositionButReleasesOnMotion) {
+  StereoRigConfig rig;
+  rig.t_b_c1.translation().x() = 0.1;
+  BackendConfig cfg;
+  cfg.enable_lm = cfg.inverse_depth = cfg.fej = true;
+  cfg.enable_local_map_reproj = false;
+  cfg.hold_confirmed_rest = true;
+  cfg.window_size = 4;
+  OpticalFlowResult flow;
+  flow.median_flow_px = 0.;
+  for (int i = 0; i < 40; ++i) {
+    TrackedFeature f;
+    f.id = i + 1;
+    f.age = 3;
+    f.uv_left = Vec2d(160 + 30 * (i % 8), 90 + 24 * (i / 8));
+    f.uv_right = f.uv_left - Vec2d(10, 0);
+    f.has_right = true;
+    flow.features.push_back(f);
+  }
+  flow.num_stereo_matches = 40;
+  SlidingWindowSmoother smoother(cfg, rig, {});
+  smoother.Initialize(0, SO3d(), {}, flow, Vec3d::Zero(), true);
+  auto tick = [&](double gyro) {
+    std::array<ImuSample, 10> imu;
+    for (auto& s : imu) {
+      flow.timestamp_ns += 5'000'000;
+      s.timestamp_ns = flow.timestamp_ns;
+      s.gyro_radps.z() = gyro;
+      s.accel_mps2 = Vec3d(0, 0, kGravityMagnitude + 0.12);
+    }
+    return smoother.Update(flow, imu, std::nullopt);
+  };
+  for (int i = 0; i < 20; ++i)
+    tick(0.);
+  const auto anchor = tick(0.);
+  ASSERT_TRUE(anchor.is_stationary);
+  for (int i = 0; i < 20; ++i) {
+    const auto still = tick(0.);
+    ASSERT_TRUE(still.valid_output && still.is_stationary);
+    EXPECT_LT((still.t_w_b.translation() - anchor.t_w_b.translation()).norm(), 1e-9);
+    EXPECT_TRUE(still.pose_covariance.allFinite());
+  }
+  // Quiet IMU alone cannot distinguish rest from constant translation.
+  // Conflicting visual evidence must release the hard constraint immediately.
+  flow.median_flow_px = 2.;
+  for (auto& f : flow.features) {
+    f.uv_left.x() += 2.;
+    f.uv_right.x() += 2.;
+  }
+  const auto moving = tick(0.);
+  ASSERT_TRUE(moving.valid_output);
+  EXPECT_GT((moving.t_w_b.translation() - anchor.t_w_b.translation()).norm(), 1e-8);
+  EXPECT_FALSE(tick(0.3).is_stationary);
+}
+
 TEST(VioPipelineTest, StationaryHoldDoesNotReuseAnAnchorAcrossMotion) {
   StereoRigConfig rig;
   rig.t_b_c1.translation().x() = 0.1;
@@ -1065,6 +1132,8 @@ TEST(VioPipelineTest, LoadsExampleYamlConfigs) {
   const std::string cfg_dir = std::string(R680_VIO_SOURCE_DIR) + "/config/";
   const auto base = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct.yaml");
   EXPECT_FALSE(base.backend.optimize_host_bearing);
+  EXPECT_EQ(base.backend.max_lm_trials, 0);
+  EXPECT_FALSE(base.backend.hold_confirmed_rest);
   EXPECT_FALSE(base.frontend.patch_covariance);
   const auto joint = VioConfig::LoadFromYaml(cfg_dir + "euroc_hf_direct_joint.yaml");
   EXPECT_TRUE(joint.backend.optimize_host_bearing);

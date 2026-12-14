@@ -216,6 +216,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
 
   if (const auto be = root["backend"]) {
     cfg.backend.use_imu = be["use_imu"].as<bool>(cfg.backend.use_imu);
+    cfg.backend.hold_confirmed_rest = be["hold_confirmed_rest"].as<bool>(false);
     cfg.backend.enable_zupt = be["enable_zupt"].as<bool>(cfg.backend.enable_zupt);
     cfg.backend.enable_wheel_prior =
         be["enable_wheel_prior"].as<bool>(cfg.backend.enable_wheel_prior);
@@ -242,6 +243,9 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.td_min_track_age = be["td_min_track_age"].as<int>(3);
     cfg.backend.enable_lm = be["enable_lm"].as<bool>(cfg.backend.enable_lm);
     cfg.backend.max_gn_iterations = be["max_gn_iterations"].as<int>(cfg.backend.max_gn_iterations);
+    cfg.backend.max_lm_trials = be["max_lm_trials"].as<int>(cfg.backend.max_lm_trials);
+    if (cfg.backend.max_lm_trials < 0)
+      throw std::invalid_argument("backend.max_lm_trials must be nonnegative");
     cfg.backend.cauchy_scale_px = be["cauchy_scale_px"].as<double>(0.);
     cfg.backend.huber_delta_px = be["huber_delta_px"].as<double>(cfg.backend.huber_delta_px);
     cfg.backend.pixel_noise_sigma =

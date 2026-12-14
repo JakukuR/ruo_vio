@@ -706,6 +706,18 @@ struct SlidingWindowSmoother::RetryCache {
     Vec2d error;
     Jacobian jh, jt;
   };
+  // Observation membership is constant for one OptimizeLm call. Only camera
+  // poses (including the FEJ poses) must be refreshed for each evaluation.
+  struct ObsRef {
+    int kf_idx;
+    const TrackedFeature* feat;
+  };
+  using Groups = std::unordered_map<FeatureId, std::vector<ObsRef>>;
+  Groups groups;
+  struct StereoPose {
+    SE3d left, right, left_jac, right_jac;
+  };
+  std::vector<StereoPose> cameras;
   std::vector<Row> rows;
   std::vector<size_t> ends;
   Eigen::MatrixXd initial_h;
@@ -784,7 +796,7 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     const auto found = target.observations.find(lm.id);
     if (found == target.observations.end())
       continue;
-    auto camera_factor = [&](const CameraModel& camera, const CameraIntrinsics& intr,
+    auto camera_factor = [&](bool left, const CameraModel& camera, const CameraIntrinsics& intr,
                              const SE3d& camera_extr, const Vec2d& uv, const Vec2d& velocity,
                              bool velocity_known, double sigma_scale, const Vec3d& cov) {
       const double obs_invvar = invvar / std::pow(std::max(1.0, sigma_scale), 2);
@@ -793,7 +805,9 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       const Vec3d host_scaled = extr.so3() * observed_ray + lm.rho * extr.translation();
       const RowPoseEval rp =
           EvalRollingShutterRowPose(static_cast<int>(index), uv.y(), intr, false);
-      const auto target_cam = rp.t_w_b * camera_extr;
+      const auto target_cam =
+          cache ? (left ? cache->cameras[index].left : cache->cameras[index].right)
+                : rp.t_w_b * camera_extr;
       const Vec3d scaled = target_cam.so3().inverse() *
                            (host_it->t_w_b.so3() * host_scaled +
                             lm.rho * (host_it->t_w_b.translation() - target_cam.translation()));
@@ -818,7 +832,9 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       const RowPoseEval rp_j =
           EvalRollingShutterRowPose(static_cast<int>(index), uv.y(), intr, true);
       const SE3d& target_pose = rp_j.t_w_b;
-      const auto target_cam_j = target_pose * camera_extr;
+      const auto target_cam_j =
+          cache ? (left ? cache->cameras[index].left_jac : cache->cameras[index].right_jac)
+                : target_pose * camera_extr;
       const Mat3d rot = target_cam_j.rotationMatrix().transpose();
       const Vec3d body = target_pose.so3().inverse() *
                          (host_pose.so3() * host_j +
@@ -836,7 +852,10 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
       jhost.rightCols<3>() = -proj * rot * host_pose.rotationMatrix() * SO3d::hat(host_j);
       jtarget.rightCols<3>() = proj * camera_extr.rotationMatrix().transpose() * SO3d::hat(body);
       const Vec2d depth =
-          proj * rot * ((host_pose * extr).translation() - target_cam_j.translation());
+          proj * rot *
+          ((cache ? cache->cameras[host_it - window_.begin()].left_jac : host_pose * extr)
+               .translation() -
+           target_cam_j.translation());
       const double weight = loss.Weight(norm) * obs_invvar;
       if (cache)
         cache->rows.push_back({host_offset, rp_j.idx_a * kStateDim, weight,
@@ -924,11 +943,11 @@ double SlidingWindowSmoother::HostedFactor(const Landmark& lm, double gate, Eige
     };
     const auto& feature = found->second;
     const bool age_ok_for_td = feature.age >= backend_cfg_.td_min_track_age;
-    camera_factor(*cam_left_, rig_cfg_.left, extr, feature.uv_left, feature.velocity_left,
+    camera_factor(true, *cam_left_, rig_cfg_.left, extr, feature.uv_left, feature.velocity_left,
                   age_ok_for_td && feature.LeftVelocityKnown(), feature.obs_sigma_scale,
                   feature.left_cov_px2);
     if (feature.has_right)
-      camera_factor(*cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
+      camera_factor(false, *cam_right_, rig_cfg_.right, rig_cfg_.t_b_c1, feature.uv_right,
                     feature.velocity_right, age_ok_for_td && feature.RightVelocityKnown(),
                     feature.RightSigmaScale(), feature.right_cov_px2);
   }
@@ -1921,20 +1940,33 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
     }
   }
 
-  if (cache)
-    cache->Begin(h, b);
   // 4. Stereo visual reprojection factors with per-landmark Schur complement elimination.
-  struct ObsRef {
-    int kf_idx = 0;
-    const TrackedFeature* feat = nullptr;
-  };
-  std::unordered_map<FeatureId, std::vector<ObsRef>> lm_obs;
-  for (int i = 0; i < n_kf; ++i) {
-    for (const auto& [fid, feat] : window_[static_cast<size_t>(i)].observations) {
-      const auto lm_it = landmarks_.find(fid);
-      if (lm_it != landmarks_.end() && lm_it->second.initialized && !lm_it->second.marginalized &&
-          !lm_it->second.is_dynamic) {
-        lm_obs[fid].push_back({i, &feat});
+  // RetryCache is only enabled for global shutter, fixed timing and fixed rays.
+  if (cache) {
+    if (linearize)
+      cache->Begin(h, b);
+    cache->cameras.resize(window_.size());
+    for (size_t i = 0; i < window_.size(); ++i) {
+      const auto& state = window_[i];
+      auto& cams = cache->cameras[i];
+      cams.left = state.t_w_b * rig_cfg_.t_b_c0;
+      cams.right = state.t_w_b * rig_cfg_.t_b_c1;
+      if (linearize) {
+        cams.left_jac = state.PoseJac() * rig_cfg_.t_b_c0;
+        cams.right_jac = state.PoseJac() * rig_cfg_.t_b_c1;
+      }
+    }
+  }
+  RetryCache::Groups scratch;
+  auto& lm_obs = cache ? cache->groups : scratch;
+  if (lm_obs.empty()) {
+    for (int i = 0; i < n_kf; ++i) {
+      for (const auto& [fid, feat] : window_[static_cast<size_t>(i)].observations) {
+        const auto lm_it = landmarks_.find(fid);
+        if (lm_it != landmarks_.end() && lm_it->second.initialized && !lm_it->second.marginalized &&
+            !lm_it->second.is_dynamic) {
+          lm_obs[fid].push_back({i, &feat});
+        }
       }
     }
   }
@@ -2105,11 +2137,7 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
   return cost;
 }
 
-double SlidingWindowSmoother::ComputeTotalCost(double gate) const {
-  return BuildLinearSystem(nullptr, nullptr, gate);
-}
-
-void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
+void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse, bool hold_rest) {
   RetryCache storage;
   RetryCache* cache = reuse && backend_cfg_.inverse_depth && !backend_cfg_.optimize_host_bearing &&
                               !backend_cfg_.estimate_td && rig_cfg_.left.line_readout_time_s == 0 &&
@@ -2124,6 +2152,7 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
   };
   double damping = 1e-4;
   double growth = 2.0;
+  int trials = 0;
   for (int iteration = 0; iteration < backend_cfg_.max_gn_iterations; ++iteration) {
     const double gate = iteration < 2 ? 80.0 : 15.0;
     Eigen::MatrixXd hessian;
@@ -2137,6 +2166,9 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
     std::vector<LandmarkStep> steps;
     double old_cost = 0.0;
     for (int attempt = 0; attempt < 8 && std::isfinite(damping); ++attempt) {
+      if (backend_cfg_.max_lm_trials > 0 && trials >= backend_cfg_.max_lm_trials)
+        return;
+      ++trials;
       if (trace)
         ++trace->attempts;
       if (attempt && cache) {
@@ -2145,7 +2177,10 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
           ++trace->reused_linearizations;
       } else {
         steps.clear();
-        old_cost = BuildLinearSystem(&hessian, &gradient, gate, &steps, damping, cache);
+        // A final trial cannot reuse a new linearization.
+        const bool last = backend_cfg_.max_lm_trials == trials;
+        old_cost =
+            BuildLinearSystem(&hessian, &gradient, gate, &steps, damping, last ? nullptr : cache);
       }
       if (!std::isfinite(old_cost))
         return;
@@ -2184,6 +2219,18 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
         damped.row(clock).setZero();
         damped.col(clock).setZero();
         gradient[clock] = 0.0;
+      }
+      // At confirmed rest the seed is the stationary anchor with zero velocity.
+      // Solve only for the free coordinates. Do not inject artificial precision
+      // into the marginal prior or the reported sensor-based covariance.
+      if (hold_rest) {
+        const int offset = (static_cast<int>(window_.size()) - 1) * kStateDim;
+        for (int first : {offset, offset + 6}) {
+          damped.middleRows(first, 3).setZero();
+          damped.middleCols(first, 3).setZero();
+          damped.block<3, 3>(first, first).setIdentity();
+          gradient.segment<3>(first).setZero();
+        }
       }
       damped.diagonal().array() += damping;
       Eigen::LDLT<Eigen::MatrixXd> solver(damped);
@@ -2261,7 +2308,11 @@ void SlidingWindowSmoother::OptimizeLm(StageTrace* trace, bool reuse) {
             finite = finite && position.allFinite();
             max_landmark_step = std::max(max_landmark_step, displacement.norm());
           }
-          const double rho = finite && predicted > 0.0 ? (old_cost - ComputeTotalCost(gate)) / predicted : -1.0;
+          double rho = -1.0;
+          if (finite && predicted > 0.0) {
+            const double cost = BuildLinearSystem(nullptr, nullptr, gate, nullptr, 0., cache);
+            rho = (old_cost - cost) / predicted;
+          }
           if (std::isfinite(rho) && rho > 0.0) {
             damping *= std::max(1.0 / 3.0, 1.0 - std::pow(2.0 * rho - 1.0, 3));
             growth = 2.0;
@@ -2318,7 +2369,8 @@ void SlidingWindowSmoother::ShiftGauge(const Vec3d& dp_gauge) {
   }
 }
 
-void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse) {
+void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse,
+                                        bool hold_rest) {
   const int n_kf = static_cast<int>(window_.size());
   const int state_size = n_kf * kStateDim + backend_cfg_.estimate_td;
 
@@ -2329,7 +2381,7 @@ void SlidingWindowSmoother::SolveWindow(Mat6d* latest_pose_cov, StageTrace* trac
   double lambda = 1e-4;
 
   if (backend_cfg_.enable_lm)
-    OptimizeLm(trace, reuse);
+    OptimizeLm(trace, reuse, hold_rest);
   for (int iter = 0; !backend_cfg_.enable_lm && iter < backend_cfg_.max_gn_iterations; ++iter) {
     // Graduated outlier gating: keep a wide capture basin on early iterations (Huber loss bounds
     // gradient) so vision can recover from IMU drift after dark blackouts, then tighten to 15 px.
@@ -4039,6 +4091,17 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     curr.velocity_w = prev_kf.velocity_w;
   }
 
+  // Only hold an established stop. Keep the usual soft constraints during
+  // braking, on missing observations, or when inertial and visual cues disagree.
+  const bool hold_rest = backend_cfg_.hold_confirmed_rest && backend_cfg_.enable_lm &&
+                         backend_cfg_.fej && curr.is_stationary && curr.has_zaru &&
+                         prev_kf_stationary && prev_kf.has_zaru && curr.preint_from_prev &&
+                         imu_quiet_streak_ >= 10 && !MeasuredImu(imu_since_prev).empty() &&
+                         !backend_cfg_.enable_wheel_prior &&
+                         prev_kf.velocity_w.norm() < 3. * backend_cfg_.zupt_vel_sigma_mps &&
+                         flow.median_flow_px >= 0. && flow.median_flow_px < 0.45 &&
+                         std::count_if(flow.features.begin(), flow.features.end(),
+                                       [](const auto& f) { return f.age > 1; }) >= 15;
   if (trace) {
     trace->anchor_ns = prev_kf.timestamp_ns;
     trace->anchor_exposure_ns = prev_kf.exposure_ns;
@@ -4091,7 +4154,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   if (trace && trace->probe_factors && !curr_stationary && backend_cfg_.enable_lm)
     probe_input = CaptureSnapshot();
   Mat6d pose_cov = Mat6d::Identity() * 1e-4;
-  SolveWindow(&pose_cov, trace);
+  SolveWindow(&pose_cov, trace, true, hold_rest);
 
   // F8: Post-solve chi-squared gating on DT edge factor; drop outlier edge factor and re-solve.
   double edge_chi2 = -1.0;
@@ -4099,7 +4162,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     edge_chi2 = EvaluateLatestEdgeChi2();
     if (edge_chi2 > edge_chi2_gate_) {
       window_.back().edge_factor_from_prev.valid = false;
-      SolveWindow(&pose_cov, trace);
+      SolveWindow(&pose_cov, trace, true, hold_rest);
     }
   }
   if (trace) {

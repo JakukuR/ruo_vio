@@ -191,7 +191,8 @@ class SlidingWindowSmoother {
   void ApplyGravityPrior(bool from_motion);
   void ShiftGauge(const Vec3d& dp_gauge);
   Vec3d WindowRevision(std::span<const Vec3d> before) const;
-  void SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse = true);
+  void SolveWindow(Mat6d* latest_pose_cov, StageTrace* trace, bool reuse = true,
+                   bool hold_rest = false);
   void MarginalizeKeyframe(int marg_idx, StageTrace* trace);
   void PruneDeadLandmarks();
 
@@ -218,7 +219,6 @@ class SlidingWindowSmoother {
                            double outlier_gate_px = 15.0,
                            std::vector<LandmarkStep>* steps = nullptr,
                            double landmark_damping = 0.0, RetryCache* cache = nullptr) const;
-  double ComputeTotalCost(double outlier_gate_px) const;
   bool ReserveLatestStereo(const Landmark& landmark) const;
   double HostedFactor(const Landmark& lm, double gate, Eigen::MatrixXd* h, Eigen::VectorXd* b,
                       std::vector<LandmarkStep>* steps, double damping, bool reserve_latest = false,
@@ -230,7 +230,7 @@ class SlidingWindowSmoother {
   bool SetHost(Landmark& lm, const Vec3d& world, FrameId exclude, bool initial);
   Vec3d WorldPoint(const Landmark& lm, double td) const;
   double td_delta_ = 0.0, prior_td_ = 0.0;
-  void OptimizeLm(StageTrace* trace, bool reuse);
+  void OptimizeLm(StageTrace* trace, bool reuse, bool hold_rest);
 
   // Assembles ONLY the Markov blanket factors touching window_[marg_idx] directly in
   // square-root Jacobian-residual form [J_m | J_r | e] (with per-landmark Householder QR

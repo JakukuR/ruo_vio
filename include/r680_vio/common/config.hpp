@@ -141,6 +141,7 @@ struct BackendConfig {
   bool guard_longitudinal_revision = false;  // Suppress poorly resolved along-track corrections.
   bool weight_height_by_excitation = false;  // Treat height_revision_gain as a maximum (up to 2).
   bool hold_td_at_nominal = false;  // Matched timing ablation with the scalar fixed.
+  int max_lm_trials = 0;  // Total attempts per solve, including retries. Zero keeps the old limit.
   // F6: Online time-offset residual bounds (t_imu = t_cam + t_kalibr + delta_td).
   // Struct defaults preserve uncalibrated synthetic unit tests; LoadFromYaml sets tight
   // calibrated residual bounds (sigma = 1 ms, clamp = 2 ms, absorb > 1.5 ms, min_age = 3).
@@ -151,6 +152,7 @@ struct BackendConfig {
   bool use_imu = true;
   bool enable_zupt = true;
   bool enable_wheel_prior = false;
+  bool hold_confirmed_rest = false;
   int window_size = 8;
   int max_gn_iterations = 5;
   double huber_delta_px = 2.0;
