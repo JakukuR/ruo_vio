@@ -72,5 +72,40 @@ class LocalAnalysis(unittest.TestCase):
             integrate_raw(raw, raw[:2, 0] + 5e6, raw[1:3, 0], np.zeros((2, 3)), np.zeros((2, 3)))
 
 
+class TrackRotationTest(unittest.TestCase):
+    def test_signed_tangent(self):
+        from vio_stage_analysis import tangent_errors
+
+        # Two tracks at opposite image radii. Tangential slip has a
+        # common rotation sign, radial displacement drops out.
+        ray = np.array([[1., 0., 1.], [-1., 0., 1.], [0., 0., 1.]])
+        residual = np.array([[3., 2.], [5., -2.], [1., 1.]])
+        axis = np.tile([0., 0., 1.], (3, 1))
+        result = tangent_errors(ray, residual, axis, np.array([200., 100.]))
+        np.testing.assert_allclose(result[:2], [2., 2.])
+        self.assertTrue(np.isnan(result[2]))
+
+    def test_lag_two_excludes_resets_gaps_and_new_ids(self):
+        from vio_stage_analysis import disjoint_pairs
+
+        ids = np.repeat([3, 4, 5, 6], 3)
+        frame = np.array([1, 2, 3, 1, 2, 4, 1, 2, 3, 1, 2, 3])
+        ok = np.ones(12, dtype=bool)
+        ok[6] = False
+        segment = np.zeros(12)
+        segment[-1] = 1
+        np.testing.assert_array_equal(disjoint_pairs(ids, frame, ok, segment), [0])
+
+    def test_common_component_ignores_unsupported_pixels_and_keeps_track_order(self):
+        from vio_stage_analysis import subtract_frame_median
+
+        frame = np.array([2, 3, 2, 3, 2, 2])
+        slip = np.array([8., -3., 10., 1., 9., 20.])
+        valid = np.array([True, True, True, True, True, False])
+        errors = subtract_frame_median(frame, slip, valid)
+        np.testing.assert_allclose(errors[:5], [-1., -2., 1., 2., 0.])
+        self.assertTrue(np.isnan(errors[5]))
+
+
 if __name__ == "__main__":
     unittest.main()

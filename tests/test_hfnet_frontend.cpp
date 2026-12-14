@@ -425,6 +425,55 @@ TEST(HfNetFrontendTest, DirectReusesMaturePatchButRejectsDuplicateAndFlatMatches
   EXPECT_THROW(MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>()), std::invalid_argument);
 }
 
+TEST(HfNetFrontendTest, LongTrackRotationUsesOriginalTemplateCoordinates) {
+  VioConfig cfg;
+  cfg.rig = MakeTestRig();
+  cfg.frontend.mode = FrontendMode::kHfDirect;
+  cfg.frontend.max_features = 48;
+  cfg.frontend.min_feature_dist_px = 12;
+  cfg.frontend.direct_interval = 10;
+  cv::Mat texture(200, 320, CV_8U);
+  cv::RNG(123).fill(texture, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(texture, texture, {5, 5}, 1.);
+  auto measure = [&](bool rotate) {
+    cfg.frontend.rotate_direct_host = rotate;
+    double sum = 0.;
+    int count = 0;
+    for (const int sign : {-1, 1}) {
+      auto tracker = MakeHfDirect(cfg, std::make_shared<SyntheticHfNetBackend>());
+      std::unordered_map<FeatureId, Vec2d> initial;
+      for (int k = 0; k <= 5; ++k) {
+        const double step = sign * 0.028;
+        const cv::Point2f center(160, 100);
+        cv::Mat left, right;
+        const auto transform = cv::getRotationMatrix2D(center, -k * step * 180. / CV_PI, 1.);
+        cv::warpAffine(texture, left, transform, texture.size(), cv::INTER_LINEAR);
+        cv::Mat shift = (cv::Mat_<double>(2, 3) << 1, 0, -10, 0, 1, 0);
+        cv::warpAffine(left, right, shift, texture.size());
+        const StereoFrame frame{1000000000 + k * 50000000, left, right};
+        const auto flow = tracker->ProcessFrame(frame, SO3d::rotZ(k ? step : 0.));
+        for (const auto& f : flow.features) {
+          if (!k)
+            initial.emplace(f.id, f.uv_left);
+          if (k == 5 && initial.contains(f.id)) {
+            const Vec2d offset = initial.at(f.id) - Vec2d(160, 100);
+            const Vec2d expected = Eigen::Rotation2Dd(k * step) * offset + Vec2d(160, 100);
+            sum += (f.uv_left - expected).squaredNorm();
+            ++count;
+          }
+        }
+      }
+    }
+    EXPECT_GT(count, 40);
+    return std::sqrt(sum / std::max(count, 1));
+  };
+  const double fixed = measure(false);
+  const double compensated = measure(true);
+  RecordProperty("fixed_px", std::to_string(fixed));
+  RecordProperty("compensated_px", std::to_string(compensated));
+  EXPECT_LT(compensated, fixed * 0.8);
+}
+
 TEST(HfNetFrontendTest, SubpixelDirectStereoWithExposureChange) {
   VioConfig c;
   c.rig = MakeTestRig();

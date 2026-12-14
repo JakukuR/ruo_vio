@@ -5,6 +5,7 @@
 #include <deque>
 #include <memory>
 #include <opencv2/core/mat.hpp>
+#include <span>
 #include <vector>
 
 #include "r680_vio/common/types.hpp"
@@ -61,6 +62,8 @@ struct LoopMatchCandidate {
   std::vector<std::pair<int, int>> local_matches;  // (query_idx, match_idx)
 };
 
+class HfNetLoopDetector;
+
 // Portable neural inference backend interface:
 // - Orin NX: TensorRT FP16 implementation
 // - RDK-X5: Horizon hbDNN INT8/INT16 implementation
@@ -73,6 +76,10 @@ class INeuralFeatureBackend {
                                               bool /*compute_global*/) {
     return Infer(gray_image, raw_out);
   }
+  // Synchronous. Backends may sample native tensors while they are alive.
+  // Only the selected features escape the call.
+  [[nodiscard]] virtual bool Detect(const cv::Mat& image, TimestampNs stamp, bool compute_global,
+                                    const HfNetLoopDetector& detector, LoopKeyframeFeatures* out);
 };
 
 struct HfNetPostProcConfig {
@@ -94,9 +101,11 @@ class HfNetLoopDetector {
 
   // Converts raw Conv-head tensors into L2-normalized global descriptor + NMS keypoints + local
   // descriptors.
+  // If supplied, local_hwc replaces raw.local_desc_map for this call only.
   [[nodiscard]] LoopKeyframeFeatures PostProcess(FrameId frame_id, TimestampNs timestamp_ns,
                                                  int orig_width, int orig_height,
-                                                 const HfNetRawOutput& raw) const;
+                                                 const HfNetRawOutput& raw,
+                                                 std::span<const float> local_hwc = {}) const;
 
   void AddKeyframe(LoopKeyframeFeatures kf);
   // Pointer is valid until the next database modification.

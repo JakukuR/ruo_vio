@@ -7,11 +7,21 @@
 
 namespace r680_vio {
 
+bool INeuralFeatureBackend::Detect(const cv::Mat& image, TimestampNs stamp, bool compute_global,
+                                    const HfNetLoopDetector& detector, LoopKeyframeFeatures* out) {
+  HfNetRawOutput raw;
+  if (!out || !InferWithOptions(image, &raw, compute_global))
+    return false;
+  *out = detector.PostProcess(0, stamp, image.cols, image.rows, raw);
+  return true;
+}
+
 HfNetLoopDetector::HfNetLoopDetector(const HfNetPostProcConfig& config) : config_(config) {}
 
 LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampNs timestamp_ns,
                                                     int orig_width, int orig_height,
-                                                    const HfNetRawOutput& raw) const {
+                                                    const HfNetRawOutput& raw,
+                                                    std::span<const float> local_hwc) const {
   LoopKeyframeFeatures out;
   out.frame_id = frame_id;
   out.timestamp_ns = timestamp_ns;
@@ -34,7 +44,8 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
   const int net_h = gh * 8;
   const size_t expected_logits = static_cast<size_t>(65 * gh * gw);
   const int spatial_stride = gh * gw;
-  std::vector<float> heatmap;
+  std::vector<float> decoded;
+  std::span<const float> heatmap;
   if (raw.score_map.size() == static_cast<size_t>(net_h * net_w)) {
     heatmap = raw.score_map;
   } else {
@@ -42,7 +53,7 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
       return out;
     }
 
-    heatmap.assign(static_cast<size_t>(net_h * net_w), 0.0F);
+    decoded.assign(static_cast<size_t>(net_h * net_w), 0.0F);
     for (int gy = 0; gy < gh; ++gy) {
       for (int gx = 0; gx < gw; ++gx) {
         const int cell_idx = gy * gw + gx;
@@ -62,10 +73,11 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
         for (int c = 0; c < 64; ++c) {
           const int py = gy * 8 + (c / 8);
           const int px = gx * 8 + (c % 8);
-          heatmap[static_cast<size_t>(py * net_w + px)] = probs[c] * inv_sum;
+          decoded[static_cast<size_t>(py * net_w + px)] = probs[c] * inv_sum;
         }
       }
     }
+    heatmap = decoded;
   }
 
   // 3. Border masking + adaptive threshold + greedy NMS + Top-K selection.
@@ -130,7 +142,11 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
   const double sx = static_cast<double>(orig_width) / static_cast<double>(net_w);
   const double sy = static_cast<double>(orig_height) / static_cast<double>(net_h);
   const int dim = raw.local_dim;
-  const bool has_desc = raw.local_desc_map.size() >= static_cast<size_t>(dim * gh * gw);
+  const bool interleaved = !local_hwc.empty();
+  const auto data = interleaved ? local_hwc : std::span<const float>(raw.local_desc_map);
+  const bool has_desc = dim > 0 && data.size() >= static_cast<size_t>(dim) * spatial_stride;
+  const size_t cell_stride = interleaved ? dim : 1;
+  const size_t channel_stride = interleaved ? 1 : spatial_stride;
 
   out.keypoints_px.reserve(kept.size());
   out.scores.reserve(kept.size());
@@ -157,19 +173,19 @@ LoopKeyframeFeatures HfNetLoopDetector::PostProcess(FrameId frame_id, TimestampN
       const float w01 = (1.0F - wx) * wy;
       const float w11 = wx * wy;
 
-      Eigen::VectorXf desc(dim);
-      for (int c = 0; c < dim; ++c) {
-        const size_t base = static_cast<size_t>(c * spatial_stride);
-        desc(c) = w00 * raw.local_desc_map[base + static_cast<size_t>(y0 * gw + x0)] +
-                  w10 * raw.local_desc_map[base + static_cast<size_t>(y0 * gw + x1)] +
-                  w01 * raw.local_desc_map[base + static_cast<size_t>(y1 * gw + x0)] +
-                  w11 * raw.local_desc_map[base + static_cast<size_t>(y1 * gw + x1)];
+      const float* a = data.data() + cell_stride * (y0 * gw + x0);
+      const float* b = data.data() + cell_stride * (y0 * gw + x1);
+      const float* c = data.data() + cell_stride * (y1 * gw + x0);
+      const float* d = data.data() + cell_stride * (y1 * gw + x1);
+      auto desc = out.local_descriptors.col(static_cast<Eigen::Index>(i));
+      for (int channel = 0; channel < dim; ++channel) {
+        const size_t k = channel * channel_stride;
+        desc(channel) = w00 * a[k] + w10 * b[k] + w01 * c[k] + w11 * d[k];
       }
       const float dnorm = desc.norm();
       if (dnorm > 1e-6F) {
         desc /= dnorm;
       }
-      out.local_descriptors.col(static_cast<Eigen::Index>(i)) = desc;
     }
   }
 

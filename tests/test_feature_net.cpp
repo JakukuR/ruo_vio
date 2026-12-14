@@ -86,6 +86,34 @@ TEST(FeatureNetTest, MissingModelAllowsOrbFallback) {
   EXPECT_EQ(LoadHfNetBackend(config), nullptr);
 }
 
+TEST(FeatureNetTest, DirectDetectionMatchesPublishedRawHeads) {
+  const char* path = std::getenv("R680_TEST_HFNET_MODEL");
+  if (!path)
+    GTEST_SKIP() << "Set R680_TEST_HFNET_MODEL to the published ONNX export";
+  OnnxBackendConfig cfg;
+  cfg.model_path = path;
+  const auto backend = LoadHfNetBackend(cfg);
+  ASSERT_NE(backend, nullptr);
+  cv::Mat input(480, 752, CV_8UC1);
+  for (int y = 0; y < input.rows; ++y)
+    for (int x = 0; x < input.cols; ++x)
+      input.at<uchar>(y, x) = ((x / 37 + y / 29) % 2) ? 220 : 30;
+  const HfNetLoopDetector detector({});
+  LoopKeyframeFeatures live;
+  for (const bool global : {true, false}) {
+    HfNetRawOutput raw;
+    ASSERT_TRUE(backend->InferWithOptions(input, &raw, global));
+    auto expected = detector.PostProcess(0, 17, input.cols, input.rows, raw);
+    ASSERT_FALSE(expected.keypoints_px.empty());
+    ASSERT_TRUE(backend->Detect(input, 17, global, detector, &live));
+    EXPECT_EQ(live.timestamp_ns, 17);
+    EXPECT_EQ(live.scores, expected.scores);
+    EXPECT_EQ(live.keypoints_px, expected.keypoints_px);
+    EXPECT_EQ(live.local_descriptors, expected.local_descriptors);
+    EXPECT_EQ(live.global_descriptor, expected.global_descriptor);
+  }
+}
+
 TEST(FeatureNetTest, PublishedModelInference) {
   const char* path = std::getenv("R680_TEST_HFNET_MODEL");
   if (!path)

@@ -343,6 +343,37 @@ def stages(base, gt, raw=None):
     return r, series
 
 
+def subtract_frame_median(frame, values, valid):
+    """Center signed errors within a frame pair, preserving track-major order."""
+    result = np.full(len(frame), np.nan)
+    if np.any(valid):
+        ix = np.flatnonzero(valid)
+        ix = ix[np.argsort(frame[ix])]
+        for group in np.split(ix, np.flatnonzero(np.diff(frame[ix])) + 1):
+            result[group] = values[group] - np.median(values[group])
+    return result
+
+
+def disjoint_pairs(ids, frame, ok, segment):
+    """Indices of disjoint increments in track-major, time-sorted observations."""
+    return np.flatnonzero(
+        (ids[:-2] == ids[2:])
+        & (segment[:-2] == segment[2:])
+        & (frame[2:] == frame[:-2] + 2)
+        & ok[:-2] & ok[2:]
+    )
+
+
+def tangent_errors(prediction, residual, axis, focal):
+    """Signed pixel error along the image motion induced by rotation about axis."""
+    d = np.cross(axis, prediction)
+    j = focal * (d[:, :2] * prediction[:, 2:] - prediction[:, :2] * d[:, 2:])
+    length = norm(j)
+    return np.divide(
+        np.sum(j * residual, axis=1), length, out=np.full(len(j), np.nan), where=length > 1e-12
+    )
+
+
 def vision(base, gt, rig):
     """Check accepted rays before backend gating. Pixel units are on the
     undistorted focal plane. Temporal residuals also contain reference error.
@@ -432,6 +463,35 @@ def vision(base, gt, rig):
         group = g & use
         r[label + "_n"] = int(sum(group))
         r[label + "_along_px"] = np.median(along[group]) if np.any(group) else None
+    # Stereo at the first exposure provides depth without using the second
+    # left pixel. Residuals still include stereo and reference uncertainty.
+    focal = np.array([left["fx"], left["fy"]])
+    up = Q.inv().apply([0., 0., 1.])[j]
+    supported = (rho[u] > 0) & (pred[:, 2] > 0.1)
+    for label, axis in (("roll", [0., 0., 1.]), ("yaw", up)):
+        slip = tangent_errors(pred, pixel, axis, focal)
+        valid = supported & np.isfinite(slip)
+        for age, subset in (("all", valid), ("mature", valid & (m["age"][u] >= 10))):
+            key = f"{label}_{age}"
+            r[key + "_n"] = int(sum(subset))
+            for percentile in (50, 90):
+                r[f"{key}_p{percentile}_px"] = (
+                    np.percentile(abs(slip[subset]), percentile) if np.any(subset) else None
+                )
+        # Lag two pairs (t,t+1) with (t+2,t+3). Adjacent displacements
+        # would share a pixel with opposite signs even under white noise.
+        paired = disjoint_pairs(m["id"][u], i, valid, f["segment"][i])
+        r[label + "_pairs"] = len(paired)
+        r[label + "_lag2_rank"] = None
+        r[label + "_centered_lag2_rank"] = None
+        if len(paired) > 1:
+            from scipy.stats import spearmanr
+
+            centered = subtract_frame_median(i, slip, valid)
+            for suffix, values in (("_lag2_rank", slip), ("_centered_lag2_rank", centered)):
+                first, second = values[paired], values[paired + 2]
+                if np.ptp(first) > 0 and np.ptp(second) > 0:
+                    r[label + suffix] = spearmanr(first, second)[0]
     return r
 
 

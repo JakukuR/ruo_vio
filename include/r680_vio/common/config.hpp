@@ -78,6 +78,7 @@ struct OpticalFlowConfig {
   double stereo_refine_gain = 0.;  // Independently tune stereo subpixel refinement.
   // Use the same normalized subpixel update for forward and reverse matches.
   bool symmetric_patch_refinement = false;
+  bool rotate_direct_host = false;  // Resample the temporal template at accumulated image roll.
   bool patch_covariance = false;
   double observation_noise_gain = 0.;  // Interpolate patch covariance with legacy weighting.
   int direct_interval = 1;  // Maximum interval between left-image descriptor refreshes.

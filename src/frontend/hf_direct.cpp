@@ -202,6 +202,27 @@ bool Consistent(const cv::Mat& source, const cv::Mat& target, const Vec2d& src, 
   return cycle_sq < limit * limit;
 }
 
+// Keep only the source pixels needed by a rotated 9x9 patch, including
+// the fractional center and bilinear support. Never resample a resample.
+struct HostPixels {
+  static constexpr int kHalf = kRadius + 2;
+  std::array<uchar, (2 * kHalf + 1) * (2 * kHalf + 1)> pixels;
+  Vec2d center;
+
+  HostPixels(const cv::Mat& image, const Vec2d& uv) {
+    const int x = int(uv.x()) - kHalf, y = int(uv.y()) - kHalf;
+    center = uv - Vec2d(x, y);
+    for (int i = 0; i < 2 * kHalf + 1; ++i)
+      std::copy_n(image.ptr<uchar>(y + i) + x, 2 * kHalf + 1,
+                  pixels.begin() + i * (2 * kHalf + 1));
+  }
+
+  bool Sample(Patch& patch, double angle) const {
+    const cv::Mat view(2 * kHalf + 1, 2 * kHalf + 1, CV_8UC1, const_cast<uchar*>(pixels.data()));
+    return patch.Read(view, center, -angle);
+  }
+};
+
 struct Track {
   TrackedFeature f;
   // Last confirmed descriptor for this track. Only export a global vector
@@ -210,7 +231,19 @@ struct Track {
   Vec2d drift = Vec2d::Zero();
   Vec3d point = Vec3d::Zero();
   Patch host;
+  std::shared_ptr<const HostPixels> original;
   double angle = 0;
+
+  bool SetHost(const cv::Mat& image, const Vec2d& uv, bool rotate) {
+    if (!host.Read(image, uv))
+      return false;
+    angle = 0.;
+    original.reset();
+    const int r = HostPixels::kHalf;
+    if (rotate && uv.x() >= r && uv.y() >= r && uv.x() < image.cols - r && uv.y() < image.rows - r)
+      original = std::make_shared<HostPixels>(image, uv);
+    return true;
+  }
 };
 
 class HfDirect final : public IFeatureFrontend {
@@ -718,18 +751,16 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
   if (external)
     pool = *external;
   else if (refresh) {
-    HfNetRawOutput raw;
     const auto begin = Clock::now();
-    if (backend_->InferWithOptions(left, &raw, global_)) {
+    HfNetPostProcConfig pc;
+    pc.max_keypoints = std::max(260, cfg_.max_features * 2);
+    pc.score_threshold = cfg_.hfnet_score_threshold;
+    if (dynamic_frames_left_) {
+      pc.max_keypoints = std::max(600, 4 * cfg_.max_features);
+      pc.score_threshold = .002;
+    }
+    if (backend_->Detect(left, frame.timestamp_ns, global_, HfNetLoopDetector(pc), &pool)) {
       ++stats_.successful;
-      HfNetPostProcConfig pc;
-      pc.max_keypoints = std::max(260, cfg_.max_features * 2);
-      pc.score_threshold = cfg_.hfnet_score_threshold;
-      if (dynamic_frames_left_) {
-        pc.max_keypoints = std::max(600, 4 * cfg_.max_features);
-        pc.score_threshold = .002;
-      }
-      pool = HfNetLoopDetector(pc).PostProcess(0, frame.timestamp_ns, left.cols, left.rows, raw);
       for (auto& uv : pool.keypoints_px)
         uv.array() -= .5;
     } else
@@ -814,10 +845,13 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
         continue;
       // Verify the original appearance while the viewpoint is compatible.
       const double angle = t.angle + roll;
+      Patch rotated;
+      const Patch& reference = t.original && std::abs(angle) < .16 && t.original->Sample(rotated, angle)
+                                   ? rotated : t.host;
       Peak anchor;
-      anchor.Search(t.host, left, peak.uv, 2);
+      anchor.Search(reference, left, peak.uv, 2);
       const bool anchored = std::abs(angle) < .16 && anchor.score > .75f &&
-                            anchor.Refine(t.host, left, cfg_.symmetric_patch_refinement) &&
+                            anchor.Refine(reference, left, cfg_.symmetric_patch_refinement) &&
                             anchor.score > .85f;
       if (anchored && (anchor.uv - peak.uv).squaredNorm() > 2.25)
         continue;
@@ -826,7 +860,7 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
         // change forces a refresh. Do not accumulate subpixel updates
         // from a succession of unverified short-baseline templates.
         if (!dynamic_frames_left_ && t.f.has_right && t.point.z() > 5.)
-          anchor.Polish(t.host, left, cfg_.direct_refine_gain);
+          anchor.Polish(reference, left, cfg_.direct_refine_gain);
         peak.uv = anchor.uv;
       }
       double cycle_sq;
@@ -837,9 +871,8 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       Track& u = next[i];
       u = t;
       if (!anchored && (anchor.score < .72f || std::abs(angle) >= .16)) {
-        if (!u.host.Read(left, peak.uv))
+        if (!u.SetHost(left, peak.uv, cfg_.rotate_direct_host))
           continue;
-        u.angle = 0;
       } else
         u.angle = angle;
       u.drift = peak.uv - gyro[i];
@@ -852,7 +885,7 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
       f.uv_left = peak.uv;
       f.quality_score = peak.score;
       if (cfg_.patch_covariance) {
-        f.left_cov_px2 = (anchored ? t.host : patch).Covariance(left, peak.uv);
+        f.left_cov_px2 = (anchored ? reference : patch).Covariance(left, peak.uv);
         f.right_cov_px2.setZero();
       }
       f.obs_sigma_scale = 1. + std::max(0., .94 - peak.score) * 3;
@@ -940,7 +973,7 @@ OpticalFlowResult HfDirect::ProcessFrame(const StereoFrame& frame, const SO3d& r
                       [&](const Vec2d& p) { return (v - p).norm() < .07 * left.cols; }))
         continue;
       Track t;
-      if (!t.host.Read(left, v))
+      if (!t.SetHost(left, v, cfg_.rotate_direct_host))
         continue;
       t.f.id = next_++;
       t.f.uv_left = v;

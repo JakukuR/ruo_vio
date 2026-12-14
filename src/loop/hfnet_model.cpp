@@ -54,7 +54,32 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
   }
 
   bool InferWithOptions(const cv::Mat& gray, HfNetRawOutput* out, bool compute_global) override {
-    if (!out || gray.empty() || gray.type() != CV_8UC1)
+    if (!out)
+      return false;
+    return Run(gray, compute_global, [&](HfNetRawOutput raw, const float* local) {
+      const int cells = raw.grid_w * raw.grid_h;
+      raw.local_desc_map.resize(cells * raw.local_dim);
+      cv::Mat src(cells, raw.local_dim, CV_32F, const_cast<float*>(local));
+      cv::Mat dst(raw.local_dim, cells, CV_32F, raw.local_desc_map.data());
+      cv::transpose(src, dst);
+      *out = std::move(raw);
+    });
+  }
+
+  bool Detect(const cv::Mat& gray, TimestampNs stamp, bool compute_global,
+              const HfNetLoopDetector& detector, LoopKeyframeFeatures* out) override {
+    if (!out)
+      return false;
+    return Run(gray, compute_global, [&](const HfNetRawOutput& raw, const float* local) {
+      const size_t count = static_cast<size_t>(raw.grid_w) * raw.grid_h * raw.local_dim;
+      *out = detector.PostProcess(0, stamp, gray.cols, gray.rows, raw, {local, count});
+    });
+  }
+
+ private:
+  template <typename Consumer>
+  bool Run(const cv::Mat& gray, bool compute_global, Consumer consume) {
+    if (gray.empty() || gray.type() != CV_8UC1)
       return false;
     cv::Mat resized, input;
     cv::resize(gray, resized, {width_, height_}, 0, 0, cv::INTER_LINEAR);
@@ -89,19 +114,13 @@ class HfNetSlamModel final : public INeuralFeatureBackend {
         const float* global = values[2].GetTensorData<float>();
         raw.global_desc_raw.assign(global, global + raw.global_dim);
       }
-      const int cells = gw * gh;
-      raw.local_desc_map.resize(cells * raw.local_dim);
-      cv::Mat src(cells, raw.local_dim, CV_32F, const_cast<float*>(local));
-      cv::Mat dst(raw.local_dim, cells, CV_32F, raw.local_desc_map.data());
-      cv::transpose(src, dst);
-      *out = std::move(raw);
+      consume(std::move(raw), local);
       return true;
     } catch (const Ort::Exception&) {
       return false;
     }
   }
 
- private:
   bool has_global_ = false;
   int width_, height_;
   Ort::Env env_;
