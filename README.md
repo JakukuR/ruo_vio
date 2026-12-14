@@ -1,267 +1,197 @@
-# ruo_vio
+# ruo_vio · HF-Direct
 
-**宿主方向与图像块协方差实验**　[EuRoC 全量回归与 TUM VI 外部检验](docs/euroc-joint.md) · [一致性与观测误差](docs/joint-diagnostics.md) · 组合版未通过精度和鲁棒性检查，保留原配置。
+面向 RDK X5 和 x86 的 C++20 双目视觉惯性里程计。输入为同步左右灰度图、带时间戳的 IMU 和相机标定。**HF-Direct** 在左图提取 HF-Net 局部特征，用图像块直接匹配完成跨帧跟踪和双目测深，后端用 5 个关键帧联合估计位姿、速度和 IMU 零偏。
 
-**EuRoC 冻结评测**　[六条留出序列的结果与过拟合分析](docs/euroc-blind.md) · [54 次回放数据](docs/euroc-blind-metrics.csv) · [版本锁定清单](docs/euroc-blind-lock.json)
+[EuRoC 配置](config/euroc_hf_direct.yaml) · [X5 部署与实拍回放](docs/x5/README.md) · [双目几何与慢转验证](docs/x5/geometry-heading.md) · [与主分支 KLT 对照](docs/vio-heading.md)
 
-**自适应位移修正**　[五条开发序列平均 ATE 6.84 cm、消融与扰动回归](docs/adaptive-revisions.md) · [逐条数据](docs/adaptive-revisions-metrics.csv) · [独立配置](config/euroc_hf_direct_adaptive.yaml)
+| 选择版本 | 适用场景 | 验证范围 |
+|---|---|---|
+| [`codex/hfnet-direct`](https://github.com/JakukuR/ruo_vio/tree/codex/hfnet-direct) | 使用本分支的直接匹配前端 | [`fcfd2e5`](https://github.com/JakukuR/ruo_vio/commit/fcfd2e54678060e488bf2e1e6d9fa519caf243e2) 增加亚像素双目补偿和慢转保护，已在 x86 回放，待 X5 复测 |
+| [`69ff92e`](https://github.com/JakukuR/ruo_vio/commit/69ff92e2b6f36396ca10ee30e1bfbd23005b540b) | 复现上次 X5 + TideSense 测试 | 板端使用 hbDNN，限制 LM 尝试次数并在确认静止后保持位置 |
+| [`main`](https://github.com/JakukuR/ruo_vio/tree/main) | 查阅原有 KLT / Hybrid 方案 | [原版架构与测试](https://github.com/JakukuR/ruo_vio/blob/bfaef448cd5d22bd7e6a958a9900be533e7c8042/README.md) |
 
-**高度与尺度一致性**　[五条序列、消融与扰动回归](docs/metric-consistency.md) · [逐条数据](docs/metric-consistency-metrics.csv) · [独立配置](config/euroc_hf_direct_metric.yaml)
+**首次运行**请按[第 4 节](#4-编译与运行)编译。已有工程要在 YAML 中指定 `frontend.mode: hf_direct` 并提供模型。切换 Git 分支不会更改设备已有的 YAML。模型权重、数据集和本机标定需要自行准备。
 
-**后端几何实验**　[远点深度加权与跨关键帧续接](docs/backend-geometry.md) · [逐条数据](docs/backend-geometry-metrics.csv) · [独立配置](config/euroc_hf_direct_backend.yaml)
-
-**局部地图与亚像素精修实验**　[五条序列与扰动回归](docs/direct-map.md) · [逐条数据](docs/direct-map-metrics.csv) · [独立配置](config/euroc_hf_direct_map.yaml)
-
-**自适应 VIO**　[五条正常序列、抗扰动回归与消融实验](docs/adaptive-vio.md) · [完整指标](docs/adaptive-vio-metrics.csv) · [独立计时](docs/adaptive-vio-timing.csv)
-
-**抗扰动实验**　[四条 EuRoC 序列与消融结果](docs/robust-vio.md) · [逐次数据](docs/robust-vio-metrics.csv) · [生成可复现的 IMU 与动态前景扰动](scripts/make_vio_stress.py)
-
-**无 KLT 入口**　[复现说明、实测与局限](docs/hf-direct.md) · [EuRoC 参数](config/euroc_hf_direct.yaml) · [直接匹配前端](src/frontend/hf_direct.cpp)
-
-使用 `frontend.mode: hf_direct` 启用 HF-Net 局部描述子、双向归一化图像块匹配和五关键帧滑窗。下方的 Hybrid 架构图与既有板端数据属于原方案。
-
-面向嵌入式机器人（RDK X5 / ARM64 / x86）的 **C++20 双目惯性里程计与全局闭环 SLAM 核心库**（Stereo-Inertial VIO + Dual-Rate 200 Hz Odometry + Local-Map Micro-Loop + Async HF-Net/g2o Loop Closure）。
-
-设计参考 **Project Aria SLAM / VINS / MSCKF / FAST-LIVO-RS** 的工程与数学思路：在消费级小基线双目与低成本 MEMS IMU 上实现 **200 Hz 低延迟里程计**、抗光照突变/弱纹理、抗特征身份漂移（Host-SE(2) 锚定光流 + 局域地图微闭环），并原生支持 **RDK X5 Horizon BPU (`hbDNN`)** 与 **ONNX Runtime** 两种神经特征加速后端。
-
----
-
-## 1. 系统架构（Architecture）
+## 1. 数据流
 
 ```mermaid
-flowchart LR
-    subgraph INPUT ["Sensor Input (Stereo + 200 Hz IMU)"]
-        IMU["200 Hz IMU Samples"]
-        ST["Stereo Gray Frames"]
-    end
-
-    subgraph FAST ["Fast Path (Main Thread, 200 Hz, Lock-Free of BA)"]
-        PUSH_IMU["PushImu() + Time-Offset Align"]
-        PRED["PredictLatestOdometry()\nIMU Preintegration from Latest Anchor"]
-        ODOM200["200 Hz Odom Output ('I' line)\nT_odom_c0 + T_map_c0 + Velocity"]
-    end
-
-    subgraph VISUAL ["Visual-Inertial Pipeline (Async Stereo Worker)"]
-        FE["Hybrid Frontend (cv::parallel_for_)\n• Gyro-Compensated KLT + Exposure Comp\n• Host-Frame SE(2) Anchored IC-KLT\n• Stereo Cycle Check (1.0 px)\n• Async HF-Net Keypoint Supplement"]
-        LMAP["Short-Term Local-Map Micro-Loop\n• 8x6 Spatial Bucketing + ZNCC >= 0.84\n• Bearing-Ray PnP RANSAC + IMU Gate"]
-        BE["Sliding Window Backend (LM + ID + FEJ)\n• Inverse-Depth Landmarks\n• Householder QR Jacobian-Domain Marginalization\n• Local-Map Huber Anchors (current KF only)\n• Rolling-Shutter Row Projection & Accel KF"]
-        GUARD["Safety Guard & Motion/Static Initializer\n• IMU Shock/Saturation & 3-Layer Dynamic Rej\n• ZARU / Standstill Guard & Relocalization"]
-    end
-
-    subgraph LOOP ["Async Global Loop Closure Thread"]
-        HF["HF-Net (C++ BPU hbDNN / ONNX Runtime)\n320x200 NetVLAD + Local Descriptors"]
-        PG["Geometric Verification + g2o 6-DoF PoseGraph\n(Gravity-Tilt Gate + Temporal Consistency)"]
-    end
-
-    IMU --> PUSH_IMU --> PRED --> ODOM200
-    PUSH_IMU -.-> BE
-    ST --> FE --> BE
-    BE -->|"Snapshots (obs>=3, reproj<1.2px)"| LMAP
-    LMAP -->|"Top-10 Verified Anchors"| BE
-    BE --> GUARD
-    GUARD -.->|"Updates Anchor (t_w_b, v, bias, t_map_odom)"| PRED
-    GUARD -->|"Keyframes"| HF --> PG
-    PG -.->|"Updates T_map_odom"| GUARD
+flowchart TD
+    L["左图"] --> HF["按需刷新 HF-Net 局部特征"]
+    L --> Track["跨帧图像块匹配"]
+    HF --> Track
+    IMU["IMU"] --> Pre["预积分与运动预测"]
+    Pre --> Track
+    Track --> Stereo["极线搜索与双向检查"]
+    R["右图"] --> Stereo
+    Stereo --> BA["逆深度滑窗优化"]
+    Pre --> BA
+    BA --> F["视觉惯性位姿 F"]
+    BA --> Anchor["更新位姿、速度和零偏"]
+    Anchor --> Predict["IMU 前向传播"]
+    IMU --> Predict
+    Predict --> I["高频预测位姿 I"]
 ```
 
-### 目录结构
+图中 `F` 和 `I` 对应流式程序的异步输出。视觉更新频率取决于图像输入和计算耗时。IMU 以 200 Hz 送入时，预测位姿可按 IMU 节奏输出，两种频率应分开统计。
 
-```text
-ruo_vio/
-├── CMakeLists.txt                      # C++20 构建；自动探测 RDK X5 hbDNN，可选 ORT / RTAB-Map
-├── include/r680_vio/
-│   ├── vio_system.hpp                  # 顶层 StereoInertialVio 与 200 Hz PredictLatestOdometry 接口
-│   ├── common/                         # types.hpp / config.hpp / camera_model.hpp (Pinhole/Kannala-Brandt)
-│   ├── imu/                            # preintegrator.hpp (流形 IMU 预积分 + 噪声/零偏雅可比)
-│   ├── frontend/                       # optical_flow.hpp / hfnet_frontend.hpp / edge_aligner.hpp
-│   ├── backend/                        # initializer.hpp / sliding_window.hpp / safety_guard.hpp
-│   └── loop/                           # feature_net.hpp / onnx_backend.hpp / pose_graph.hpp
-├── src/
-│   ├── vio_system.cpp                  # 双速率主控、局域微闭环调度、重定位与恢复状态机
-│   ├── frontend/                       # 多核并行光流、Host-SE(2) 模板匹配、Hybrid HF-Net 前端
-│   ├── backend/                        # 滑窗 LM+ID+FEJ 优化器、Householder QR 边缘化、安全门控
-│   └── loop/
-│       ├── hfnet_bpu.cpp               # RDK X5 原生 C++ Horizon BPU (hbDNN) 推理后端 (~12.9 ms)
-│       ├── hfnet_model.cpp             # 统一后端加载器（自动路由 BPU / ORT）
-│       ├── onnx_backend.cpp            # x86 / ARM ONNX Runtime 推理后端
-│       └── pose_graph.cpp              # 异步 NetVLAD 检索 + PnP 验证 + g2o 6-DoF 位姿图优化
-├── apps/
-│   ├── vio_las2_runner.cpp             # ★ 生产级双速率流式 Runner（200 Hz 'I' + 异步 'F' + REP-103 Z-up）
-│   ├── euroc_runner.cpp                # EuRoC / TUM-VI 离线数据集评测 CLI
-│   ├── rtabmap_runner.cpp              # 可选 RTAB-Map 联合离线建图 Runner
-│   └── live_runner.cpp                 # 可选 RTAB-Map 实时 Runner
-├── live/                               # TideSense 实机双目校正与二进制封包适配器
-├── config/                             # 默认 YAML（euroc_hybrid_default.yaml / ov9281 / d455 等）
-├── scripts/                            # EuRoC ATE 评测、消融实验、轨迹绘图与数据转换脚本
-├── docs/                               # phase1-lm.md / phase23.md 阶段设计记录
-└── tests/                              # 10 套 GoogleTest 单元与集成测试
-```
+## 2. 算法与配置
 
----
+- [跨帧跟踪](src/frontend/hf_direct.cpp)用运动预测缩小搜索范围，在 9×9 图像块上进行零均值归一化互相关、亚像素拟合和反向检查。HF-Net 只处理左图，转动较快或跟踪点不足时提前刷新。此路径不调用 KLT。
+- **双目几何**沿标定极线搜索右图。深度不可靠时保留左目观测。启动后的前 8 帧内收集 3 次一致估计，对小偏差额外检查方向与观测散布。补偿在本次跟踪期间冻结，不写回外参文件。
+- [滑窗后端](src/backend/sliding_window.cpp)优化重投影误差和 IMU 预积分残差，采用逆深度、LM、首次估计雅可比（FEJ）和 QR 边缘化。图像块匹配用于生成观测，后端不做全窗口光度优化。
+- **慢转保护**在共享后端比较绕重力轴的持续角速度与原始像素运动。两者吻合时否决静止判定，避免将真实转动吸收到陀螺零偏中。该检查无法提供绝对航向参考。
 
-## 2. 核心算法详解（Algorithms）
+| 参数 | [EuRoC 模板](config/euroc_hf_direct.yaml) | X5 回放 |
+|---|---:|---:|
+| `frontend.mode` | `hf_direct` | `hf_direct` |
+| `frontend.max_features` | 120 | 120 |
+| `frontend.direct_interval`，最长刷新间隔（帧） | 3 | 3 |
+| `backend.window_size` / `max_gn_iterations` | 5 / 4 | 5 / 4 |
+| `backend.max_lm_trials`，每次求解的总尝试次数上限 | 0（沿用原限制） | 3 |
+| `backend.hold_confirmed_rest`，确认静止后保持位置 | `false` | `true` |
+| `backend.enable_local_map_reproj` / `loop_closure.enabled` | `false` / `false` | `false` / `false` |
 
-### 2.1 前端：抗身份漂移的混合视觉前端（Hybrid Frontend）
-1. **陀螺仪补偿 + 曝光补偿 KLT（`src/frontend/optical_flow.cpp`）**
-   - 利用帧间 IMU 积分旋转 $R_{c_{\text{curr}}, c_{\text{prev}}}$ 预测特征初值，大幅提升快速转弯跟踪率；
-   - 引入仿射光照/曝光增益补偿，抑制明暗突变场景（LightStress / 室内开关灯）的跟踪丢失；
-   - 全流程通过 `cv::parallel_for_` 确定性并行（时间跟踪、Host-SE(2)、双目匹配、环检、70 网格补点），RDK X5 ARM64 上前端耗时下降 **42%+**。
-2. **Host-Frame SE(2) 锚定 IC-KLT（消除 KLT 特征身份漂移）**
-   - 针对传统帧间 KLT 逐帧累积漂移（Feature Identity Drift）的原理性缺陷，特征首次建链时在宿主关键帧提取局部模板，并在后续跟踪帧用旋转预测 + 逆向组合（Inverse Compositional）SE(2) 直接与宿主帧模板对齐校验，剔除缓慢滑移的劣质轨迹。
-3. **双目双向循环一致性检验（Stereo Cycle Check）**
-   - 左→右追踪后再做右→左回追，闭环误差超过阈值（默认 `1.0 px`）直接剔除，杜绝外点深度污染三角化。
-4. **异步神经网络特征补点（Hybrid HF-Net）**
-   - 按周期异步调用 HF-Net（X5 BPU 仅 `12.9 ms`）在弱纹理区域补充神经关键点，并复用同一份 NetVLAD 全局描述子给闭环与重定位模块，实现“一次推理、前端 + 闭环 + 重定位三用”。
+本分支保留 `klt`、`hfnet` 和 [`hybrid`](config/euroc_hybrid_default.yaml) 模式。可选的[全局回环](src/loop/pose_graph.cpp)需要带 NetVLAD 全局描述子的完整模型。下列 HF-Direct 结果均关闭回环。
 
-### 2.2 后端：滑窗非线性优化与局域微闭环（Sliding Window Backend）
-1. **Levenberg-Marquardt + 逆深度 + 真雅可比域 Householder QR FEJ 边缘化（`src/backend/sliding_window.cpp`）**
-   - 路标采用宿主关键帧逆深度参数化（Inverse Depth），天然兼顾近处与远处特征；
-   - 边缘化采用 Householder QR 在真雅可比域直接消元，并严格实施 **FEJ（First-Estimates Jacobian）**，保证 4-DoF 不可观零空间（全局平移 + 偏航）不引入虚假信息；
-   - 结合 **FAST-LIVO-RS** 启发：支持滚动快门逐行曝光时间投影、曝光中点对齐与基于线/角加速度的自适应关键帧触发。
-2. **短期局域地图微闭环（Short-Term Local-Map Micro-Loop）**
-   - 缓存近期滑窗外高置信度路标快照（`kf_obs_count >= 3` 且 `mean_reproj_px < 1.2 px`），当相机重新扫回视野（间隔 $\ge$ 窗口长度，排除短暂 KLT 闪烁）时，通过 `8×6` 空间分桶 + 宿主模板 `ZNCC >= 0.84` + 归一化射线 PnP RANSAC（`1.8 px`）+ IMU 一致性验证，取前 10 个内点生成重投影因子；
-   - **关键数值隔离**：局域地图 Huber 因子**仅作用于当前最新关键帧 `window_.back()`，且明确不写入 Householder QR 边缘化先验**，彻底避免锁死 4-DoF 规范自由度导致的轨迹畸变。
-3. **IMU 鲁棒性与安全门控（`src/backend/safety_guard.cpp`）**
-   - 支持静止初始化与运动中立体惯性初始化（Motion-in-Progress Init）；
-   - 解耦旋转/平移 Huber 核、加速度计零偏可观性门控、冲击/饱和检测、抗手持晃动 ZARU 静止保护与 3 层动态外点剔除；
-   - 视觉退化或短暂失锁时自动进入 `Degraded / Reloc` 状态，依靠最近关键帧与 HF-Net 特征平滑恢复。
+## 3. 实测结果
 
-### 2.3 双速率 200 Hz 里程计与异步全局闭环
-- **双速率解耦（`StereoInertialVio::PredictLatestOdometry` + `apps/vio_las2_runner.cpp --async-imu-odom`）**：
-  - 主线程实时接收 200 Hz IMU，仅轻锁 `imu_mutex_` 从最新视觉锚点前向积分输出 **200 Hz 里程计**（永远不被后端 BA 阻塞）；
-  - 后台线程异步消费最新双目帧并刷新视觉锚点与 `T_map_odom`；
-  - 输出统一到 **ROS REP-103 重力对齐 `+Z` 朝上** 坐标系（仅去初始 `yaw0` 与平移，严格保留重力方向）。
-- **异步全局闭环（`src/loop/pose_graph.cpp`）**：
-  - NetVLAD 检索候选帧 → 局部描述子比率检验 + 3D-2D PnP RANSAC → 重力倾角一致性与时间一致性双重验证 → g2o 6-DoF PoseGraph 优化更新 `T_map_odom`。
+### X5 + TideSense 板端回放
 
----
+同一段 95.01 秒、1,943 对双目图像的记录。运动段同步处理所有输入帧，另按原始时间戳异步回放测有效视觉频率。静置指标取放稳后 44 秒的首尾位置差。
 
-## 3. 实测基准（Benchmarks）
+| 指标 | 主分支 KLT | HF-Direct `5658187` | HF-Direct `69ff92e` |
+|---|---:|---:|---:|
+| 运动段有效位姿 / 输入 | 363 / 368 | 364 / 368 | 364 / 368 |
+| 同步单帧均值 / P95（ms） | 128.71 / 187.65 | 73.53 / 124.83 | 57.59 / 94.82 |
+| 异步有效视觉频率（Hz） | 6.39 | 12.11–12.33 | 16.50–16.56 |
+| 静置 44 秒首尾位置差（cm） | 5.012 | 5.244 | 0.270 |
 
-### 3.1 EuRoC MAV 数据集（ATE RMSE，SE(3) 对齐）
+相机输入约 20.44 Hz，板端仍有跳帧。记录没有外部参考轨迹，静置位置差只能反映放稳后的稳定性。[测试方法与延迟分布](docs/x5/README.md) · [逐段数据](docs/x5/replay.csv)
 
-| 序列 | 模式 | ATE RMSE | 说明 |
-|---|---|---:|---|
-| `V1_01_easy` | KLT + Host-SE(2) + LM/ID/FEJ + Local-Map | **5.75 cm** | 较无局域微闭环 (`5.85 cm`) 进一步收敛 |
-| `V1_03_difficult` | KLT + Host-SE(2) + LM/ID/FEJ + Local-Map | **8.08 cm** | 高动态强旋转序列 |
-| `V1_03_difficult` | Hybrid (HF-Net) + Local-Map | **8.30 cm** | 较早期基线 (`8.88 cm`) 显著提升 |
-| `V1_03` LightStress | Hybrid (HF-Net) + 曝光补偿 KLT | **11.61 cm** | `2139 / 2149` 有效跟踪（极端明暗突变） |
+### 双目与慢转更新（`69ff92e` → `fcfd2e5`，x86）
 
-### 3.2 RDK X5 实机室外/室内长距离实测（TideSense 7.5 cm 基线双目 + 200 Hz IMU）
+| 输入 | 结果 |
+|---|---|
+| TideSense 室内抽样，422 对图像 | 跳过启动后，双方都有匹配的 415 帧中，帧内平均绝对纵向残差的中位数从 0.732 降至 0.203 px |
+| 合成慢转 4 秒，真实转角 −4.125° / +2.750° | 基线两次均输出 0°，新版在停转时输出 −4.254° / +2.832°。静止并注入陀螺零偏时两版均输出 0° |
+| EuRoC 五条开发序列，原标定 | 两版导出的轨迹逐字节相同，均零丢失。光照扰动和断图恢复结果也相同 |
+| 同五条序列，统一注入 0.5 px 等效标定偏差 | MH_05 的 30 秒相对位移误差从 24.57 降至 18.19 cm。V1_01 位移略有改善、航向误差增加 0.011°，其余三条不变 |
 
-[HF-Direct 板端回放与配置](docs/x5/README.md)记录了同一段手持运动的异步输出频率、放稳后的漂移，以及限制 LM 重试次数对 EuRoC 相对误差的影响。
+合成慢转区间单帧均值由 4.21 增至 7.23 ms，新版 P95 为 14.10 ms。以上为本地回放，完整室内路线的定位误差和新版 X5 实时性仍待验证。[实验设计与限制](docs/x5/geometry-heading.md) · [分段误差](docs/x5/geometry-euroc.csv) · [压力测试](docs/x5/geometry-stress.csv)
 
-- **129.4 m 连续 150.2 s 办公楼大圈实测**（同时与 BPU DStereo V2.7 + RTAB-Map 并发运行）：
-  - 里程计输出速率：**`202.4 Hz`**（`30,359` 帧，零断流）
-  - 129.4 m 纯开环首尾闭合误差：**`0.84 m`（`0.65%` 漂移）**，SE(3) 对齐 RMSE `0.51 m`，尺度 `0.9932`，高度 Z 漂移 `0.15 m`
-  - 闭环触发：**6 次** BPU HF-Net + g2o 全局闭环 + **201 次**局域微闭环（HF-Net 单次 BPU 推理 **`12.9 ms`**）
+## 4. 编译与运行
 
----
-
-## 4. 快速部署与测试（Build, Test & Deploy）
-
-### 4.1 依赖安装（Ubuntu 22.04 · x86_64 或 ARM64）
+### 4.1 获取分支和依赖
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y \
-  build-essential cmake ninja-build pkg-config \
-  libeigen3-dev libopencv-dev libyaml-cpp-dev libfmt-dev libgtest-dev \
-  libg2o-dev   # 或 ROS 2 Humble 下安装 ros-humble-libg2o
-```
-
-> **Sophus**（仅头文件）：若 `/usr/include/sophus/se3.hpp` 不存在，可安装 `ros-humble-sophus` 或从上游克隆 Sophus 头文件至 `/usr/local/include/sophus`（也可通过 `-DSOPHUS_INCLUDE_DIR=...` 指定）。
-
----
-
-### 4.2 x86_64 开发机编译与单元测试
-
-```bash
-git clone git@github.com:JakukuR/ruo_vio.git
+git clone --branch codex/hfnet-direct https://github.com/JakukuR/ruo_vio.git
 cd ruo_vio
 
-# 1) 基础编译（纯 CPU / KLT 模式，零额外 SDK）
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+# Ubuntu 22.04
+sudo apt-get update
+sudo apt-get install -y build-essential cmake pkg-config libeigen3-dev \
+  libopencv-dev libyaml-cpp-dev libfmt-dev libgtest-dev python3-venv
+```
 
-# 2) 运行全部 10 套 GoogleTest 单元与集成测试
+另需 **g2o** 和 **Sophus**。确保 CMake 能找到 `g2oConfig.cmake` 和 `sophus/se3.hpp`。使用 ROS 2 Humble 提供的依赖时，先执行 `source /opt/ros/humble/setup.bash`。非标准安装路径可用 `-Dg2o_DIR=...` 和 `-DSOPHUS_INCLUDE_DIR=...` 指定。
+
+### 4.2 x86 · ONNX Runtime
+
+准备 ONNX Runtime C++ SDK（含 `include/` 和 `lib/`）及 HFNet-SLAM 发布版 `original.onnx`。将示例中的路径换成本机路径，以下命令均在仓库根目录运行。[模型校验值与导出说明](docs/hf-direct.md)
+
+```bash
+ORT_ROOT=/path/to/onnxruntime-linux-x64
+MODEL=/path/to/original.onnx
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT="$ORT_ROOT"
+cmake --build build -j 3
+
+python3 -m venv build/py
+source build/py/bin/activate
+python3 -m pip install numpy==1.26.4 onnx==1.17.0 onnxruntime==1.23.2 \
+  scipy PyYAML opencv-python-headless==4.10.0.84
+python3 scripts/export_hfnet_local.py "$MODEL" build/hfnet-local.onnx
+
+R680_TEST_HFNET_MODEL="$MODEL" R680_TEST_HFNET_LOCAL="$PWD/build/hfnet-local.onnx" \
+  ctest --test-dir build --output-on-failure -j 2
+```
+
+不需要数据集即可检查慢转和静止行为。脚本生成带纹理的平面、双目图像和含噪 IMU，输出真实转角、停转时估计值及再次静置后的估计值。
+
+```bash
+python3 scripts/replay_slow_yaw.py --runner build/vio_las2_runner \
+  --model build/hfnet-local.onnx
+```
+
+### 4.3 RDK X5 · hbDNN
+
+板端安装 Horizon DNN SDK 后，CMake 检测到 `dnn/hb_dnn.h` 和 `libdnn.so` 时会编译 [BPU 后端](src/loop/hfnet_bpu.cpp)。板端运行使用已编译的 `.bin` 模型。[X5 导出脚本](scripts/export_hfnet_x5_local.py)生成量化前的 ONNX 图，仍需使用板端对应的工具链转换。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 3
 ctest --test-dir build --output-on-failure
 ```
 
-如需启用 **ONNX Runtime HF-Net 推理**（x86 跑 Hybrid 模式与神经网络闭环）：
+复制 [EuRoC 模板](config/euroc_hf_direct.yaml) 为 `direct_x5.yaml`，替换为本机**校正后**的左右相机参数、分辨率、相机到 IMU 外参、时间偏移及 IMU 噪声参数。在已有的 `backend` 段中加入以下两行以复现板端配置。
 
-```bash
-cmake -S . -B build-ort -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DONNXRUNTIME_ROOT=/path/to/onnxruntime-linux-x64
-cmake --build build-ort -j
-ctest --test-dir build-ort --output-on-failure
+```yaml
+  max_lm_trials: 3
+  hold_confirmed_rest: true
 ```
 
----
+### 4.4 EuRoC 单序列回放
 
-### 4.3 RDK X5 (ARM64 + Horizon BPU `hbDNN`) 编译与测试
-
-当板端已安装 Horizon BPU SDK（`/usr/include/dnn/hb_dnn.h` 与 `libdnn.so`）时，CMake **自动探测并编译 `src/loop/hfnet_bpu.cpp`**，无需额外参数：
+在第 4.2 节的环境中使用 EuRoC 原始标定。设置 `MAV` 指向包含 `cam0`、`cam1` 和 `imu0` 的目录。真值仅在第二步离线评估时读取。
 
 ```bash
-source /opt/ros/humble/setup.bash   # 若使用 ROS 2 的 libg2o / RTAB-Map
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH=/opt/ros/humble
-cmake --build build -j 4
-
-# 运行单元测试（传入板端 HF-Net BPU 模型可顺带测 BPU 推理通路）
-R680_TEST_HFNET_MODEL=/path/to/hfnet_320x200.bin \
-  ctest --test-dir build --output-on-failure
-```
-
----
-
-### 4.4 离线数据集评测（EuRoC MAV）
-
-```bash
-# 已按 4.2 启用 ONNX Runtime，Python 环境需安装 onnx、onnxruntime、numpy
-python3 scripts/export_hfnet_local.py /path/to/original.onnx build/hfnet-local.onnx
 MAV=/path/to/EuRoC/V1_01_easy/mav0
-./build/r680_vio_euroc_runner config/euroc_hf_direct.yaml "$MAV" /tmp/v1_01_traj.tum \
+build/r680_vio_euroc_runner config/euroc_hf_direct.yaml "$MAV" build/v1_01.tum \
   --hfnet-model build/hfnet-local.onnx --rng-seed 42
-python3 scripts/eval_euroc_ate.py /tmp/v1_01_traj.tum "$MAV/state_groundtruth_estimate0/data.csv"
+python3 scripts/eval_euroc_ate.py build/v1_01.tum \
+  "$MAV/state_groundtruth_estimate0/data.csv" --diagnostics
 ```
 
----
+本机使用上述命令回放 V1_01 时，日志显示 `Processed 2912 frames, valid=2842, lost=0`，初始化耗时 3.5 秒。可用这组数据检查输入是否完整。
 
-### 4.5 生产级双速率流式 Runner（`vio_las2_runner`）
+该示例使用仓库模板的默认求解设置。复现第 3 节的 x86 分段对照时，请保留 EuRoC 标定，只加入第 4.3 节的两项后端参数，按[分段分析方法](scripts/vio_stage_analysis.py)评估。
 
-`vio_las2_runner` 通过 `stdin` 接收二进制双目 + IMU 流，并在异步模式下向 `stdout` 输出 **IMU 预测 `I` 行**与 **视觉更新 `F` 行**（均已对齐到重力 `+Z` 朝上的 REP-103 坐标系）：
+### 4.5 TideSense 流式输入与回放
+
+[流式程序](apps/vio_las2_runner.cpp)从标准输入读取二进制包，位姿写入标准输出，日志写入标准错误。先用同步模式逐帧检查跟踪。以下示例需要准备对应相机的配置、模型、静态偏置和录制包。
 
 ```bash
-./build/vio_las2_runner \
-  config/euroc_hybrid_default.yaml \
-  /path/to/hfnet_320x200.bin \
-  /path/to/imu_bias.yaml \
-  --threads 3 \
-  --async-imu-odom \
-  --enable-loop \
-  --loop-min-gap 25 \
-  --dump-opt-traj /tmp/opt-traj.txt \
-  < sensor.packets
+build/vio_las2_runner direct_x5.yaml hfnet_320x200.bin tidesense_imu_bias.yaml \
+  --threads 3 < sensor.packets > poses.txt
 ```
 
-- **二进制输入包格式（Little-Endian）**：`PacketHeader { int64 ts_ns; uint32 num_imu; }` + `num_imu × { int64 ts_ns; double wx, wy, wz, ax, ay, az; }` + `left_gray (W×H u8)` + `right_gray (W×H u8)`。
-- 使用 `--async-imu-odom` 时，可将 `num_imu` 的最高位置 1，低 31 位存样本数，后面只发 IMU 样本，省略两张图。单样本即时发送使用 `0x80000001`，图像到达时再发计数为 0 的普通双目包。每 50 ms 打包 10 条 IMU 会造成输出突发。
-- **双速率输出格式**：
-  - `I <stamp_ns> <ox oy oz oqx oqy oqz oqw> <mx my mz mqx mqy mqz mqw> <vx vy vz>`（基于连续 IMU 的前向预测，实际节奏取决于上游送包和调度）
-  - `F <fid> <stamp_ns> <done_ns> <valid> <state> <tracked> <stereo> <odom_pose(7)> <map_pose(7)> <loops> <local_map_matches> <vio_ms>`（异步双目 VIO 更新）
+实时接入时加 `--async-imu-odom`。异步模式默认只保留最新待处理图像，直接重定向文件会以读取速度送包。测实时频率时应按采集时间戳送包。加 `--no-drop` 会等待队列空闲，可能增加延迟。
 
----
+<details>
+<summary>输入包与输出字段</summary>
 
-## 5. 关键配置参数说明（`config/euroc_hybrid_default.yaml`）
+小端紧凑排列。普通包依次包含 12 字节包头 `int64 timestamp_ns, uint32 num_imu`、若干 56 字节 IMU 样本 `int64 timestamp_ns, double wx, wy, wz, ax, ay, az`、左右各一张 W×H 的 8 位灰度图。角速度用 rad/s，加速度用 m/s²。
 
-| 参数路径 | 默认值 | 作用 |
-|---|---|---|
-| `frontend.mode` | `hybrid` | `hf_direct`（无 KLT）、`hfnet`、`klt` 或 `hybrid` |
-| `frontend.enable_host_anchored_klt` | `true` | 开启宿主帧 SE(2) 锚定 IC-KLT，抑制长程特征身份漂移 |
-| `frontend.stereo_cycle_max_px` | `1.0` | 双目双向环检阈值（像素），过滤错误视差 |
-| `frontend.enable_exposure_comp_klt` | `true` | 开启帧间曝光补偿，提升明暗突变鲁棒性 |
-| `backend.enable_lm` / `inverse_depth` / `fej` | `true` | LM 阻尼 + 逆深度参数化 + FEJ Householder QR 边缘化 |
-| `backend.enable_local_map_reproj` | `true` | 开启短期局域地图微闭环（`local_map_query_stride` 控制抽帧频率） |
-| `backend.window_size` / `max_gn_iterations` | `8` / `6` | 滑窗大小与最大迭代次数（RDK X5 实时建议 `6` / `4` 或 `5` / `3`） |
+异步模式支持将 `num_imu` 的最高位置 1，低 31 位为 IMU 样本数，此时包尾不带图像。可用 `0x80000001` 逐个发送 IMU 样本，图像到达时再发送计数为 0 的普通双目包。
+
+```text
+I stamp_ns odom_pose(7) map_pose(7) vx vy vz
+F fid stamp_ns done_ns valid state tracked stereo odom_pose(7) map_pose(7) loops local_map_matches vio_ms
+```
+
+同步输出使用相同的视觉字段，省略开头的 `F`。位姿顺序为 `x y z qx qy qz qw`，坐标系重力对齐、+Z 朝上。请先检查 `valid` 再使用位姿。采集时间戳和本机单调时钟 `done_ns` 可能使用不同时间基准。
+
+</details>
+
+## 5. 代码与实验索引
+
+| 主题 | 入口 |
+|---|---|
+| C++ 集成 | [系统接口](include/r680_vio/vio_system.hpp) · [双速率调度](src/vio_system.cpp) · [配置定义](include/r680_vio/common/config.hpp) · [构建选项](CMakeLists.txt) |
+| RTAB-Map | 设置 `-DRTABMAP_ROOT=/path/to/rtabmap` 并准备依赖后构建[离线建图](apps/rtabmap_runner.cpp)和[实时程序](apps/live_runner.cpp) |
+| 分环节定位漂移 | [阶段分解](docs/vio-stage-audit.md) · [关键帧与因子](docs/vio-factor-audit.md) · [IMU 传播](docs/vio-propagation.md) · [速度更新](docs/vio-velocity.md) · [航向与 KLT 对照](docs/vio-heading.md) |
+| 泛化与一致性 | [六条 EuRoC 留出序列](docs/euroc-blind.md) · [冻结版本清单](docs/euroc-blind-lock.json) · [EuRoC 与 TUM VI 外部检验](docs/euroc-joint.md) · [观测不确定度](docs/joint-diagnostics.md) |
+| 直接法早期实验 | [前端设计](docs/hf-direct.md) · [抗扰动](docs/robust-vio.md) · [自适应权重](docs/adaptive-vio.md) · [局部地图与亚像素](docs/direct-map.md) |
+| 后端候选方案 | [远点与跨帧续接](docs/backend-geometry.md) · [高度与尺度](docs/metric-consistency.md) · [自适应位移修正](docs/adaptive-revisions.md) |
+
+历史报告中的 9.02、7.67 和 6.84 cm 是三个冻结版本在五条开发序列上的平均 ATE。6.84 cm 版本在六条留出序列上出现回退，因此保留为[独立实验配置](config/euroc_hf_direct_adaptive.yaml)。各报告的参数、模型和提交以对应实验记录为准。
