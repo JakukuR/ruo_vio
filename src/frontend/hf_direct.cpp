@@ -439,8 +439,21 @@ void HfDirect::CheckStereoAlignment(const std::vector<Vec3d>& samples) {
   if (pitch_samples_.size() != 3)
     return;
   const double angle = median(pitch_samples_);
-  if (std::abs(angle) * focal_ <= .75)
-    return;
+  if (std::abs(angle) * focal_ <= .75) {
+    // A small residual is meaningful only if it dominates the scatter of the
+    // rays *and* persists in every frame. Repeated tracks are correlated, so
+    // don't shrink this bound by sqrt(N). Keep a subpixel dead band even for
+    // identical, quantized observations.
+    std::vector<double> deviations;
+    deviations.reserve(alignment_samples_.size());
+    for (const auto& sample : alignment_samples_)
+      deviations.push_back(std::abs(sample.z() - angle));
+    const double sigma = 1.4826 * median(deviations);
+    const double margin = std::max(.125 / focal_, 2. * sigma);
+    for (double vote : pitch_samples_)
+      if (vote * std::copysign(1., angle) <= margin)
+        return;
+  }
   stereo_rotation_ = SO3d::exp(angle * axis);
   // Estimate only the additional optical-axis rotation and vertical focal
   // scale supported by cross-epipolar residuals over a wide field of view.

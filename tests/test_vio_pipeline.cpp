@@ -756,6 +756,71 @@ TEST(VioPipelineTest, ConfirmedRestKeepsPositionButReleasesOnMotion) {
   EXPECT_FALSE(tick(0.3).is_stationary);
 }
 
+TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
+  StereoRigConfig rig;
+  rig.t_b_c0 = SE3d(SO3d::rotY(M_PI / 2.), Vec3d::Zero());
+  rig.t_b_c1 = rig.t_b_c0 * SE3d(SO3d(), Vec3d(.1, 0., 0.));
+  BackendConfig cfg;
+  cfg.enable_lm = cfg.inverse_depth = cfg.fej = cfg.enable_zupt = true;
+  cfg.hold_confirmed_rest = true;
+  auto cam = CameraModel::Create(rig.left);
+  // Alternating vibration has real per-frame motion but no net yaw.
+  // A vertically scrolling scene with transverse gyro bias is not a yaw cue.
+  struct Trial {
+    double rate;
+    bool vibration;
+    bool scrolling;
+  };
+  for (const auto& [rate, vibration, scrolling] :
+       {Trial{-.018, false, false}, Trial{.012, false, false}, Trial{0., false, false},
+        Trial{0., true, false}, Trial{0., false, true}}) {
+    SlidingWindowSmoother smoother(cfg, rig, {});
+    OpticalFlowResult flow;
+    flow.median_flow_px = 0.;  // Derotation removes a genuine pure turn.
+    VioEstimate estimate;
+    for (int k = 0; k <= 40; ++k) {
+      const int steps = std::max(k - 10, 0);
+      const double yaw = .05 * (vibration ? .012 * (steps % 2) : rate * steps);
+      const SE3d pose(scrolling ? SO3d::rotY(.012 * .05 * steps) : SO3d::rotZ(yaw), Vec3d::Zero());
+      for (int i = 0; i < 48; ++i) {
+        const Vec3d p = rig.t_b_c0 * Vec3d(.25 * (i % 8 - 3.5), .24 * (i / 8 - 2.5), 3.);
+        TrackedFeature f;
+        f.id = i + 1;
+        f.age = k + 1;
+        ASSERT_TRUE(cam->Project((pose * rig.t_b_c0).inverse() * p, &f.uv_left));
+        f.has_right = cam->Project((pose * rig.t_b_c1).inverse() * p, &f.uv_right);
+        if (k == 0) {
+          flow.features.push_back(f);
+        } else {
+          f.has_left_velocity = true;
+          f.velocity_left = (f.uv_left - flow.features[i].uv_left) / .05;
+          flow.features[i] = f;
+        }
+      }
+      flow.num_stereo_matches = flow.features.size();
+      if (k == 0) {
+        smoother.Initialize(0, SO3d(), {}, flow);
+        continue;
+      }
+      flow.velocity_reference_ns = flow.timestamp_ns;
+      std::array<ImuSample, 10> imu;
+      for (auto& sample : imu) {
+        flow.timestamp_ns += 5000000;
+        sample.timestamp_ns = flow.timestamp_ns;
+        sample.accel_mps2.z() = kGravityMagnitude;
+        // Same nonzero gyro reading with static pixels should still learn a bias.
+        const double measured = vibration ? (k % 2 ? .012 : -.012) : (rate == 0. ? .012 : rate);
+        sample.gyro_radps[scrolling ? 1 : 2] = k <= 10 ? 0. : measured;
+      }
+      estimate = smoother.Update(flow, imu, std::nullopt);
+      ASSERT_TRUE(estimate.valid_output);
+    }
+    EXPECT_EQ(estimate.is_stationary, rate == 0.);
+    EXPECT_NEAR(estimate.t_w_b.so3().log().z(), 1.5 * rate, .002);
+    EXPECT_NEAR(estimate.bias.gyro[scrolling ? 1 : 2], rate == 0. && !vibration ? .012 : 0., .003);
+  }
+}
+
 TEST(VioPipelineTest, StationaryHoldDoesNotReuseAnAnchorAcrossMotion) {
   StereoRigConfig rig;
   rig.t_b_c1.translation().x() = 0.1;

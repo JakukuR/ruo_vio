@@ -17,6 +17,38 @@
 namespace r680_vio {
 namespace {
 
+// A slow turn can have zero *derotated* flow. Compare uncorrected image
+// motion to the yaw field before accepting a zero angular rate measurement.
+// Evidence can veto rest, never establish it (e.g. during a visual outage).
+bool ImageSupportsYaw(const OpticalFlowResult& flow, const CameraModel& camera,
+                      const Vec3d& omega_camera) {
+  if (!flow.velocity_reference_ns || flow.features.size() < 15)
+    return false;
+  const double dt = NsToSec(flow.timestamp_ns - *flow.velocity_reference_ns);
+  if (!(dt > 0. && dt <= .1))
+    return false;
+  const SO3d previous_from_current = SO3d::exp(omega_camera * dt);
+  int usable = 0, supporting = 0;
+  for (const auto& f : flow.features) {
+    if (f.age < 2 || !f.LeftVelocityKnown() || !f.velocity_left.allFinite())
+      continue;
+    Vec3d ray;
+    Vec2d previous;
+    if (!camera.Unproject(f.uv_left, &ray) ||
+        !camera.Project(previous_from_current * ray, &previous))
+      continue;
+    const Vec2d predicted = f.uv_left - previous;
+    // Ignore motion below subpixel resolution. Require agreement in both
+    // direction and magnitude to reduce false vetoes from moving objects.
+    if (predicted.squaredNorm() < .125 * .125)
+      continue;
+    ++usable;
+    if ((f.velocity_left * dt - predicted).squaredNorm() < .5 * predicted.squaredNorm())
+      ++supporting;
+  }
+  return usable >= 15 && supporting * 3 >= 2 * usable;
+}
+
 inline double HuberWeight(double err_norm, double delta) {
   if (err_norm <= delta) {
     return 1.0;
@@ -1475,6 +1507,21 @@ bool SlidingWindowSmoother::DetectStationary(const OpticalFlowResult& flow,
     // rolling mean can momentarily cancel through zero and trigger a false stationary lock.
     if (imu_since_prev.size() >= 6 && step_g.norm() > 0.045) {
       inst_launch_shock = true;
+    }
+    if (!inst_launch_shock && imu_since_prev.size() >= 6 &&
+        flow.velocity_reference_ns == ref_kf.timestamp_ns) {
+      // Only rotation around gravity is invisible to the accelerometer.
+      // Alternating vibration produces coherent pixels too. Require the
+      // rolling yaw rate to be closer to this step's rate than to zero.
+      const Vec3d up_body = ref_kf.t_w_b.so3().inverse() * Vec3d::UnitZ();
+      const double yaw_rate = step_g.dot(up_body);
+      const double mean_yaw_rate = gyro_mean.dot(up_body);
+      if (std::abs(mean_yaw_rate - yaw_rate) < std::abs(mean_yaw_rate) &&
+          ImageSupportsYaw(flow, *cam_left_,
+                           rig_cfg_.t_b_c0.so3().inverse() * (yaw_rate * up_body))) {
+        imu_quiet_streak_ = 0;
+        return false;
+      }
     }
     const double inst_lin_accel =
         (ref_kf.t_w_b.so3() * (step_a - ref_bias.accel) + gravity_w_).norm();

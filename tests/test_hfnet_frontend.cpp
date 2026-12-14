@@ -699,6 +699,44 @@ TEST(HfNetFrontendTest, DirectStereoEstimatesSmallConsistentEpipolarShiftOnlyAtS
   EXPECT_LT(run(5, 2).num_stereo_matches, 10);
 }
 
+TEST(HfNetFrontendTest, DirectCorrectsRepeatableSubpixelPitchButNotAnIsolatedShift) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.frontend.max_features = 48;
+  c.frontend.min_feature_dist_px = 12;
+  cv::Mat texture(220, 380, CV_8UC1);
+  cv::RNG(371).fill(texture, cv::RNG::UNIFORM, 0, 255);
+  cv::GaussianBlur(texture, texture, {5, 5}, 1.);
+  const cv::Matx33d k(250., 0., 160., 0., 250., 100., 0., 0., 1.);
+  auto tracker = MakeHfDirect(c, std::make_shared<SyntheticHfNetBackend>());
+  auto replay = [&](int i, double pitch_px) {
+    const double a = pitch_px / 250.;
+    const cv::Matx33d rot(1., 0., 0., 0., cos(a), -sin(a), 0., sin(a), cos(a));
+    const cv::Mat left = texture(cv::Rect(16 + i, 10, 320, 200));
+    const cv::Mat right = texture(cv::Rect(26 + i, 10, 320, 200));
+    cv::Mat shifted;
+    cv::warpPerspective(right, shifted, k * rot * k.inv(), right.size(), cv::INTER_CUBIC);
+    return tracker->ProcessFrame({1000000000LL + 50000000LL * i, left, shifted});
+  };
+  for (double pitch : {-.48, .55}) {
+    tracker->Reset();
+    replay(0, pitch);
+    replay(1, pitch);
+    replay(2, pitch);
+    const auto result = replay(3, pitch);
+    ASSERT_GE(result.num_stereo_matches, 25);
+    EXPECT_LT(result.mean_stereo_epipolar_err_px, .10);
+  }
+  tracker->Reset();
+  replay(0, 0.);
+  replay(1, .55);
+  replay(2, 0.);
+  replay(3, 0.);
+  const auto clean = replay(4, 0.);
+  ASSERT_GE(clean.num_stereo_matches, 25);
+  EXPECT_LT(clean.mean_stereo_epipolar_err_px, .05);
+}
+
 TEST(HfNetFrontendTest, StartupAlignmentReducesFieldDependentEpipolarError) {
   VioConfig c;
   c.rig = MakeTestRig();

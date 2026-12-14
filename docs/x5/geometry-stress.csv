@@ -1,0 +1,11 @@
+test,sequence,base_valid,new_valid,base_lost,new_lost,base_segments,new_segments,base_recoveries,new_recoveries,base_mean_recovery_s,new_mean_recovery_s,base_inertial_restarts,new_inertial_restarts
+black,MH_05_difficult,2241,2241,21,21,1,1,1,1,1.05,1.05,1,1
+black,V1_01_easy,2822,2822,20,20,1,1,1,1,1,1,0,0
+black,V1_03_difficult,2118,2118,21,21,1,1,1,1,1.05,1.05,1,1
+black,V2_02_medium,2317,2317,21,21,1,1,1,1,1.05,1.05,1,1
+black,V2_03_difficult,1838,1838,21,21,1,1,1,1,1.05,1.05,1,1
+light,MH_05_difficult,2262,2262,0,0,1,1,0,0,0,0,0,0
+light,V1_01_easy,2842,2842,0,0,1,1,0,0,0,0,0,0
+light,V1_03_difficult,2139,2139,0,0,1,1,0,0,0,0,0,0
+light,V2_02_medium,2338,2338,0,0,1,1,0,0,0,0,0,0
+light,V2_03_difficult,1859,1859,0,0,1,1,0,0,0,0,0,0
