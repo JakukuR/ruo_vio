@@ -1,0 +1,14 @@
+{
+  "dataset-room1_512_16": {
+    "archive": "https://cdn2.vision.in.tum.de/tumvi/exported/euroc/512_16/dataset-room1_512_16.tar",
+    "md5": "51d2b8d93ee4ada47ec0b2d10115dcf8",
+    "sha256": "20354392eab5cc82c9770ed29cf0130c5acce0db54a257571499008fb34c398f",
+    "mocap0_sha256": "24c577e2dcddcd54a4b5d9d988277d00b3b1b64785033bce93775da75eb95fa5"
+  },
+  "dataset-room2_512_16": {
+    "archive": "https://cdn2.vision.in.tum.de/tumvi/exported/euroc/512_16/dataset-room2_512_16.tar",
+    "md5": "412ec1596f2973a5cefac6a351a43486",
+    "sha256": "70343c5bbd9d674d0a2790bf934ee7d9cc08c1dea7cd77747a5557e4c94973f6",
+    "mocap0_sha256": "da8e819b98d75398c86cc723f9236b9ae4e621f754f52073e0af78395bc43d5e"
+  }
+}

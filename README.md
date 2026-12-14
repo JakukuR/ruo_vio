@@ -1,5 +1,7 @@
 # ruo_vio
 
+**宿主方向与图像块协方差实验**　[EuRoC 全量回归与 TUM VI 外部检验](docs/euroc-joint.md) · [一致性与观测误差](docs/joint-diagnostics.md) · 组合版未通过精度和鲁棒性检查，保留原配置。
+
 **EuRoC 冻结评测**　[六条留出序列的结果与过拟合分析](docs/euroc-blind.md) · [54 次回放数据](docs/euroc-blind-metrics.csv) · [版本锁定清单](docs/euroc-blind-lock.json)
 
 **自适应位移修正**　[五条开发序列平均 ATE 6.84 cm、消融与扰动回归](docs/adaptive-revisions.md) · [逐条数据](docs/adaptive-revisions-metrics.csv) · [独立配置](config/euroc_hf_direct_adaptive.yaml)
