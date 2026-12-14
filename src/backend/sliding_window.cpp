@@ -3457,6 +3457,18 @@ void SlidingWindowSmoother::CommitPendingFrame(StageTrace* trace) {
   }
 }
 
+// A temporary frame can be replaced during the next update. Integrating
+// through it must not split a physical IMU step into extra noise samples.
+static void AppendImuInterval(std::vector<ImuSample>& history, std::span<const ImuSample> next) {
+  if (!history.empty() && !next.empty()) {
+    if (history.back().interpolated)
+      history.pop_back();
+    if (next.front().interpolated)
+      next = next.subspan(1);
+  }
+  history.insert(history.end(), next.begin(), next.end());
+}
+
 VioEstimate SlidingWindowSmoother::RollbackAndPropagateImu(
     TimestampNs timestamp_ns, std::span<const ImuSample> imu_since_prev) {
   if (pending_snapshot_.has_value()) {
@@ -3466,14 +3478,14 @@ VioEstimate SlidingWindowSmoother::RollbackAndPropagateImu(
   has_pending_commit_ = false;
   pending_is_kf_ = false;
 
-  for (const auto& s : imu_since_prev) {
+  for (const auto& s : MeasuredImu(imu_since_prev)) {
     recent_imu_.push_back(s);
   }
   const TimestampNs imu_cutoff_ns = timestamp_ns - 250'000'000;
   while (recent_imu_.size() > 6 && recent_imu_.front().timestamp_ns < imu_cutoff_ns) {
     recent_imu_.pop_front();
   }
-  imu_since_last_kf_.insert(imu_since_last_kf_.end(), imu_since_prev.begin(), imu_since_prev.end());
+  AppendImuInterval(imu_since_last_kf_, imu_since_prev);
   low_vision_streak_ = std::min(low_vision_streak_ + 1, 20);
 
   VioEstimate est;
@@ -3783,7 +3795,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     pending_snapshot_.reset();
   }
 
-  for (const auto& s : imu_since_prev) {
+  for (const auto& s : MeasuredImu(imu_since_prev)) {
     recent_imu_.push_back(s);
   }
   const TimestampNs imu_cutoff_ns = flow.timestamp_ns - 250'000'000;  // 0.25 s rolling window
@@ -3791,7 +3803,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     recent_imu_.pop_front();
   }
 
-  const bool curr_stationary = DetectStationary(flow, imu_since_prev);
+  const bool curr_stationary = DetectStationary(flow, MeasuredImu(imu_since_prev));
   // Preserve the last moving estimate and its preintegration on entry to a
   // stop. Otherwise replacing the temporary frame can join two distinct
   // stationary intervals and jump back to the earlier anchor.
@@ -3806,7 +3818,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     window_.pop_back();
   }
 
-  imu_since_last_kf_.insert(imu_since_last_kf_.end(), imu_since_prev.begin(), imu_since_prev.end());
+  AppendImuInterval(imu_since_last_kf_, imu_since_prev);
 
   const KeyframeState& prev_kf = window_.back();
   const bool prev_kf_stationary = prev_kf.is_stationary;

@@ -83,6 +83,8 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.imu.gyro_random_walk = imu["gyro_random_walk"].as<double>(cfg.imu.gyro_random_walk);
     cfg.imu.accel_random_walk = imu["accel_random_walk"].as<double>(cfg.imu.accel_random_walk);
     cfg.imu.reject_impulses = imu["reject_impulses"].as<bool>(false);
+    cfg.imu.interpolate_boundaries = imu["interpolate_boundaries"].as<bool>(false);
+    cfg.imu.midpoint_covariance = imu["midpoint_covariance"].as<bool>(false);
     cfg.imu.integrated_velocity_floor = imu["integrated_velocity_floor"].as<bool>(false);
     cfg.imu.adaptive_noise_gain = imu["adaptive_noise_gain"].as<double>(0.);
     cfg.imu.adaptive_notch = imu["adaptive_notch"].as<bool>(false);

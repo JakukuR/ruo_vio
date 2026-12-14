@@ -292,12 +292,9 @@ void StereoInertialVio::PushWheel(const WheelSample& sample) {
 std::vector<ImuSample> StereoInertialVio::ExtractImuInterval(TimestampNs t_start_ns,
                                                              TimestampNs t_end_ns) {
   std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-  std::vector<ImuSample> out;
-  for (const auto& s : imu_queue_) {
-    if (s.timestamp_ns >= t_start_ns && s.timestamp_ns <= t_end_ns) {
-      out.push_back(s);
-    }
-  }
+  const double limit = std::clamp(4. / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
+  auto out = ImuPreintegrator::Slice(imu_queue_, t_start_ns, t_end_ns,
+                                     config_.imu.interpolate_boundaries ? limit : 0.);
   while (imu_queue_.size() > 10 && imu_queue_.front().timestamp_ns < t_start_ns - 50'000'000) {
     imu_queue_.pop_front();
   }
@@ -969,6 +966,36 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
         (tracks_dropped || (illum_delta_ratio > config_.edge_aligner.illum_jump_ratio &&
                          surviving_tracks < config_.edge_aligner.klt_low_track_threshold * 2))));
 
+  // Edge alignment and local-map projection need the same exposure-time seed.
+  // A future IMU sample need not have arrived yet. Only hold the last sample
+  // over a short tail, never over an outage.
+  std::optional<SE3d> exposure_pose;
+  auto predict_exposure_pose = [&]() -> SE3d {
+    if (exposure_pose)
+      return *exposure_pose;
+    if (!config_.backend.use_imu || imu_interval.empty() ||
+        (config_.imu.interpolate_boundaries && !contiguous_imu()))
+      return smoother_->LatestPose();
+    ImuPreintegrator pre(config_.imu, latest_estimate_.bias);
+    TimestampNs tc = last_stereo_ns_;
+    const ImuSample* prev = &imu_interval.front();
+    for (const auto& sample : imu_interval) {
+      if (sample.timestamp_ns > tc) {
+        pre.Integrate(prev->gyro_radps, prev->accel_mps2, sample.gyro_radps, sample.accel_mps2,
+                      NsToSec(sample.timestamp_ns - tc), sample.noise);
+        tc = sample.timestamp_ns;
+      }
+      prev = &sample;
+    }
+    if (config_.imu.interpolate_boundaries && tc < frame.timestamp_ns)
+      pre.Integrate(prev->gyro_radps, prev->accel_mps2, prev->gyro_radps, prev->accel_mps2,
+                    NsToSec(frame.timestamp_ns - tc), prev->noise);
+    Vec3d unused_velocity;
+    pre.PredictState(smoother_->LatestPose(), latest_estimate_.velocity_w, latest_estimate_.bias,
+                     Vec3d(0., 0., -kGravityMagnitude), &exposure_pose.emplace(), &unused_velocity);
+    return *exposure_pose;
+  };
+
   std::optional<EdgePoseFactor> edge_factor;
   double edge_ms = 0.0;
   // The recovery cache already owns both keyframe images. Compute its stereo
@@ -985,31 +1012,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       static_cast<int>(last_kf_edge_points_3d_.size()) >= config_.edge_aligner.min_inlier_points) {
     // Seed DT alignment from last keyframe -> current relative pose (using IMU delta when
     // available so fast turns stay inside the DT convergence basin).
-    SE3d t_b_kf_curr = smoother_->LastKeyframePose().inverse() * smoother_->LatestPose();
-    if (config_.backend.use_imu && !imu_interval.empty()) {
-      ImuPreintegrator pre_guess(config_.imu, latest_estimate_.bias);
-      TimestampNs tc = last_stereo_ns_;
-      Vec3d pg = imu_interval.front().gyro_radps;
-      Vec3d pa = imu_interval.front().accel_mps2;
-      for (const auto& s : imu_interval) {
-        if (s.timestamp_ns <= tc) {
-          pg = s.gyro_radps;
-          pa = s.accel_mps2;
-          continue;
-        }
-        pre_guess.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc),
-                            s.noise);
-        tc = s.timestamp_ns;
-        pg = s.gyro_radps;
-        pa = s.accel_mps2;
-      }
-      SE3d pred_pose;
-      Vec3d pred_vel;
-      pre_guess.PredictState(smoother_->LatestPose(), latest_estimate_.velocity_w,
-                             latest_estimate_.bias, Vec3d(0.0, 0.0, -kGravityMagnitude), &pred_pose,
-                             &pred_vel);
-      t_b_kf_curr = smoother_->LastKeyframePose().inverse() * pred_pose;
-    }
+    const SE3d t_b_kf_curr = smoother_->LastKeyframePose().inverse() * predict_exposure_pose();
     const SE3d t_c_curr_kf =
         (config_.rig.t_b_c0.inverse() * t_b_kf_curr * config_.rig.t_b_c0).inverse();
 
@@ -1068,29 +1071,8 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
   if (config_.backend.enable_local_map_reproj && run_lmap_query &&
       tracking_state_ == TrackingState::kTracking && !local_map_.empty() &&
       !frame.left_gray.empty() && !smoother_->IsStationary()) {
-    SE3d pred_pose = smoother_->LatestPose();
-    if (config_.backend.use_imu && !imu_interval.empty()) {
-      ImuPreintegrator pre_lm(config_.imu, latest_estimate_.bias);
-      TimestampNs tc = last_stereo_ns_;
-      Vec3d pg = imu_interval.front().gyro_radps;
-      Vec3d pa = imu_interval.front().accel_mps2;
-      for (const auto& s : imu_interval) {
-        if (s.timestamp_ns <= tc) {
-          pg = s.gyro_radps;
-          pa = s.accel_mps2;
-          continue;
-        }
-        pre_lm.Integrate(pg, pa, s.gyro_radps, s.accel_mps2, NsToSec(s.timestamp_ns - tc), s.noise);
-        tc = s.timestamp_ns;
-        pg = s.gyro_radps;
-        pa = s.accel_mps2;
-      }
-      Vec3d unused_vel;
-      pre_lm.PredictState(smoother_->LatestPose(), latest_estimate_.velocity_w,
-                          latest_estimate_.bias, Vec3d(0.0, 0.0, -kGravityMagnitude), &pred_pose,
-                          &unused_vel);
-    }
-    local_map_obs = QueryLocalMapMicroLoop(frame.left_gray, pred_pose, smoother_->LastKeyframeId());
+    local_map_obs = QueryLocalMapMicroLoop(frame.left_gray, predict_exposure_pose(),
+                                           smoother_->LastKeyframeId());
   }
 
   // F3: Solve candidate with marginalization deferred until SafetyGuard approves.

@@ -174,7 +174,7 @@ InitResult VioInitializer::TryMotionInitialize(const StereoRigConfig& rig,
   for (size_t k = 1; k < n_buf; ++k) {
     const auto& prev_f = motion_buffer_[k - 1];
     const auto& curr_f = motion_buffer_[k];
-    if (curr_f.timestamp_ns <= prev_f.timestamp_ns || curr_f.imu_since_prev.size() < 2) {
+    if (curr_f.timestamp_ns <= prev_f.timestamp_ns || MeasuredImu(curr_f.imu_since_prev).size() < 2) {
       continue;
     }
 

@@ -52,6 +52,10 @@ struct ImuNoiseConfig {
   double max_jerk_mps3 = 4400.;
   // Integrate the velocity regularizer into position over the same interval.
   bool integrated_velocity_floor = false;
+  // Differentiate the actual two-endpoint rule for interval noise propagation.
+  bool midpoint_covariance = false;
+  // Interpolate exposure endpoints from timestamp-bracketing IMU samples.
+  bool interpolate_boundaries = false;
 };
 
 enum class FrontendMode : uint8_t {

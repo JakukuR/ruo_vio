@@ -1,12 +1,109 @@
 #include <gtest/gtest.h>
 
 #include <Eigen/Eigenvalues>
+#include <deque>
 
 #include "r680_vio/imu/conditioner.hpp"
+#include "r680_vio/imu/keyframe_velocity.hpp"
 #include "r680_vio/imu/preintegrator.hpp"
 
 namespace r680_vio {
 namespace {
+
+TEST(KeyframeVelocityTest, RevisesThePreviousStampOnlyForAValidInterval) {
+  VioEstimate output;
+  output.timestamp_ns = 150'000'000;
+  output.segment_id = 3;
+  output.is_keyframe = true;
+  output.valid_output = true;
+  EXPECT_FALSE(RevisedKeyframeVelocity(output));
+  output.t_w_b = SE3d(SO3d::exp(Vec3d(0., 0., M_PI)), Vec3d::Zero());
+  output.velocity_w = Vec3d(4., 3., 1.);
+  output.keyframe_motion = KeyframeMotion{
+      100'000'000, SE3d(SO3d::exp(Vec3d(0., 0., M_PI / 2.)), Vec3d::Zero()), Vec3d::UnitX()};
+  const auto previous = RevisedKeyframeVelocity(output);
+  ASSERT_TRUE(previous);
+  EXPECT_EQ(previous->timestamp_ns, 100'000'000);
+  EXPECT_EQ(previous->segment_id, 3u);
+  EXPECT_LT((previous->velocity_w - Vec3d(4., 2., 1.)).norm(), 1e-12);
+  output.valid_output = false;
+  EXPECT_FALSE(RevisedKeyframeVelocity(output));
+  output.valid_output = true;
+  output.keyframe_motion->previous_ns = output.timestamp_ns;
+  EXPECT_FALSE(RevisedKeyframeVelocity(output));
+}
+
+TEST(ImuPreintegratorTest, InterpolatesOnlyBracketedExposureBoundaries) {
+  std::deque<ImuSample> samples;
+  // Linear acceleration in x, constant angular rate about x.
+  for (int ms : {0, 5, 10, 15}) {
+    samples.push_back({ms * 1'000'000LL, Vec3d(.5, 0., 0.), Vec3d(.1 * ms, 0., 0.)});
+  }
+  auto clipped = ImuPreintegrator::Slice(samples, 2'000'000, 14'000'000, .02);
+  ASSERT_EQ(clipped.size(), 4u);
+  EXPECT_EQ(clipped.front().timestamp_ns, 2'000'000);
+  EXPECT_EQ(clipped.back().timestamp_ns, 14'000'000);
+  EXPECT_EQ(MeasuredImu(clipped).size(), 2u);
+  ImuPreintegrator pre({}, {});
+  for (size_t i = 1; i < clipped.size(); ++i) {
+    const auto& a = clipped[i - 1];
+    const auto& b = clipped[i];
+    pre.Integrate(a.gyro_radps, a.accel_mps2, b.gyro_radps, b.accel_mps2,
+                  NsToSec(b.timestamp_ns - a.timestamp_ns));
+  }
+  EXPECT_NEAR(pre.DeltaV().x(), .0096, 1e-12);
+  EXPECT_NEAR(pre.DeltaR().log().x(), .006, 1e-12);
+  samples.pop_back();
+  clipped = ImuPreintegrator::Slice(samples, 2'000'000, 14'000'000, .02);
+  EXPECT_EQ(clipped.back().timestamp_ns, 10'000'000);
+  samples.push_back({90'000'000, Vec3d::Zero(), Vec3d::Zero()});
+  clipped = ImuPreintegrator::Slice(samples, 5'000'000, 80'000'000, .02);
+  EXPECT_EQ(clipped.size(), 2u);
+  EXPECT_EQ(MeasuredImu(clipped).size(), 2u);
+  EXPECT_TRUE(ImuPreintegrator::Slice(samples, 20'000'000, 70'000'000, .02).empty());
+}
+
+TEST(ImuPreintegratorTest, CovarianceMatchesPerturbedMotion) {
+  ImuNoiseConfig cfg;
+  cfg.midpoint_covariance = true;
+  cfg.gyro_noise_density = 0.01;
+  cfg.accel_noise_density = 0.002;
+  // Three independent, piecewise constant rate errors, each affecting both
+  // endpoints of its interval. Keep jerk below the adaptive variance gate.
+  const double dt[] = {.01, .02, .015};
+  const auto integrate = [&](int step, const Vec3d& dw, const Vec3d& da) {
+    ImuPreintegrator pre(cfg, {});
+    for (int i = 0; i < 3; ++i) {
+      Vec3d w(.6, -.5, .3 * i), a(1., .1 * i, 9.);
+      if (step == i) {
+        w += dw;
+        a += da;
+      }
+      pre.Integrate(w, a, w + Vec3d(.1, .2, -.1), a + Vec3d(.3, -.4, .25), dt[i]);
+    }
+    return pre;
+  };
+  const auto ref = integrate(-1, Vec3d::Zero(), Vec3d::Zero());
+  Mat9d expected = Mat9d::Zero();
+  for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 6; ++k) {
+      auto error = [&](double eps) {
+        Vec3d dw = Vec3d::Zero(), da = Vec3d::Zero();
+        (k < 3 ? dw : da)[k % 3] = eps;
+        const auto p = integrate(i, dw, da);
+        Eigen::Matrix<double, 9, 1> e;
+        e << (ref.DeltaR().inverse() * p.DeltaR()).log(), p.DeltaV() - ref.DeltaV(),
+            p.DeltaP() - ref.DeltaP();
+        return e;
+      };
+      const double sigma = k < 3 ? cfg.gyro_noise_density : cfg.accel_noise_density;
+      const auto jac = ((error(1e-5) - error(-1e-5)) / 2e-5).eval();
+      expected += sigma * sigma / dt[i] * jac * jac.transpose();
+    }
+  }
+  const Mat9d scale = expected.diagonal().cwiseSqrt().cwiseInverse().asDiagonal();
+  EXPECT_LT((scale * (ref.Covariance() - expected) * scale).norm(), 1e-6);
+}
 
 TEST(ImuPreintegratorTest, IntegratedFloorIsPositiveAndWhitensVelocityPositionJointly) {
   ImuNoiseConfig noise;

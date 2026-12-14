@@ -49,6 +49,8 @@ struct ImuSample {
   Vec3d gyro_radps = Vec3d::Zero();
   Vec3d accel_mps2 = Vec3d::Zero();
   ImuNoiseScale noise{};
+  // Synthetic integration boundary, never an additional stationary observation.
+  bool interpolated = false;
 };
 
 struct WheelSample {

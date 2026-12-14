@@ -195,7 +195,7 @@ int main(int argc, char** argv) try {
                  " [--light-stress] [--edge-mode off|adaptive|always] [--no-imu]"
                  " [--enable-hybrid] [--enable-loop] [--hfnet-model <path>] [--out-loop-tum "
                  "<path>] [--out-imu-tum <100hz.tum>] [--stage-trace <prefix>] [--probe-factors] "
-                 "[--out-kf-motion <csv>] [--out-velocity "
+                 "[--buffer-imu-end] [--out-kf-motion <csv>] [--out-velocity "
                  "<csv>] [--enable-lm] [--inverse-depth] [--fej] "
                  "[--estimate-td | --hold-td-at-nominal] [--dt-covariance] [--diag]\n";
     return 2;
@@ -208,6 +208,7 @@ int main(int argc, char** argv) try {
   std::string out_map_path;
   std::string stage_prefix;
   bool probe_factors = false;
+  bool buffer_imu_end = false;
   std::string velocity_path, motion_path;
   std::string imu_tum_path;
   bool light_stress = false;
@@ -316,6 +317,8 @@ int main(int argc, char** argv) try {
       out_map_path = argv[++i];
     } else if (arg == "--out-imu-tum" && i + 1 < argc) {
       imu_tum_path = argv[++i];
+    } else if (arg == "--buffer-imu-end") {
+      buffer_imu_end = true;
     } else if (arg == "--probe-factors") {
       probe_factors = true;
     } else if (arg == "--stage-trace" && i + 1 < argc) {
@@ -461,6 +464,13 @@ int main(int argc, char** argv) try {
       const auto& sample = imu_data[imu_idx++];
       vio.PushImu(sample);
       publish_predictions(std::min(c0.ts_ns - 1, sample.timestamp_ns - imu_offset_ns));
+    }
+
+    // Offline latency experiment only. Deliver one additional sample if the
+    // camera time falls between readings. Do not emit future predictions.
+    if (buffer_imu_end && imu_idx > 0 && imu_idx < imu_data.size() &&
+        imu_data[imu_idx - 1].timestamp_ns < c0.ts_ns + imu_offset_ns) {
+      vio.PushImu(imu_data[imu_idx++]);
     }
 
     r680_vio::StereoFrame frame;

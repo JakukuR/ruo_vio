@@ -1,11 +1,22 @@
 #pragma once
 
 #include <Eigen/Core>
+#include <deque>
+#include <span>
 
 #include "r680_vio/common/config.hpp"
 #include "r680_vio/common/types.hpp"
 
 namespace r680_vio {
+
+// Strip the optional endpoint samples of a single exposure interval.
+[[nodiscard]] inline std::span<const ImuSample> MeasuredImu(std::span<const ImuSample> samples) {
+  if (!samples.empty() && samples.front().interpolated)
+    samples = samples.subspan(1);
+  if (!samples.empty() && samples.back().interpolated)
+    samples = samples.first(samples.size() - 1);
+  return samples;
+}
 
 // Right Jacobian of SO(3) and its inverse (Forster et al., TRO 2017).
 [[nodiscard]] Mat3d RightJacobianSO3(const Vec3d& phi);
@@ -18,6 +29,12 @@ class ImuPreintegrator {
   ImuPreintegrator(const ImuNoiseConfig& noise, const ImuBias& linearization_bias);
 
   void Reset(const ImuBias& linearization_bias);
+
+  // Clip a sorted, already available IMU queue to a camera interval. Preserve
+  // empty intervals and do not interpolate across a dropout or extrapolate.
+  [[nodiscard]] static std::vector<ImuSample> Slice(const std::deque<ImuSample>& queue,
+                                                    TimestampNs start, TimestampNs end,
+                                                    double max_gap_s);
 
   // Midpoint integration over interval [t_k, t_k + dt_s].
   void Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, const Vec3d& gyro_1,

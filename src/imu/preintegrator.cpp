@@ -1,7 +1,9 @@
 #include "r680_vio/imu/preintegrator.hpp"
 
 #include <Eigen/Cholesky>
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace r680_vio {
 
@@ -31,6 +33,38 @@ Mat3d RightJacobianInverseSO3(const Vec3d& phi) {
 ImuPreintegrator::ImuPreintegrator(const ImuNoiseConfig& noise, const ImuBias& linearization_bias)
     : noise_(noise), lin_bias_(linearization_bias) {
   Reset(linearization_bias);
+}
+
+std::vector<ImuSample> ImuPreintegrator::Slice(const std::deque<ImuSample>& queue,
+                                               TimestampNs start, TimestampNs end,
+                                               double max_gap_s) {
+  if (end <= start)
+    return {};
+  const auto first = std::lower_bound(
+      queue.begin(), queue.end(), start,
+      [](const ImuSample& sample, TimestampNs t) { return sample.timestamp_ns < t; });
+  const auto last = std::upper_bound(
+      first, queue.end(), end,
+      [](TimestampNs t, const ImuSample& sample) { return t < sample.timestamp_ns; });
+  if (first == last)
+    return {};
+
+  std::vector<ImuSample> out;
+  out.reserve(static_cast<size_t>(last - first) + 2);
+  auto boundary = [&](const ImuSample& a, const ImuSample& b, TimestampNs t) {
+    const auto span = b.timestamp_ns - a.timestamp_ns;
+    if (span <= 0 || NsToSec(span) > max_gap_s)
+      return;
+    const double f = static_cast<double>(t - a.timestamp_ns) / static_cast<double>(span);
+    out.push_back({t, a.gyro_radps + f * (b.gyro_radps - a.gyro_radps),
+                   a.accel_mps2 + f * (b.accel_mps2 - a.accel_mps2), b.noise, true});
+  };
+  if (first != queue.begin() && first->timestamp_ns > start)
+    boundary(*std::prev(first), *first, start);
+  out.insert(out.end(), first, last);
+  if (last != queue.end() && std::prev(last)->timestamp_ns < end)
+    boundary(*std::prev(last), *last, end);
+  return out;
 }
 
 void ImuPreintegrator::Reset(const ImuBias& linearization_bias) {
@@ -78,19 +112,29 @@ void ImuPreintegrator::Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, cons
   // Covariance propagation in tangent space [d_theta(3), d_v(3), d_p(3)].
   Mat9d f = Mat9d::Identity();
   const Mat3d step_rt = d_r_step.matrix().transpose();
-  const Mat3d r_mid = (delta_r_ * SO3d::exp(0.5 * phi)).matrix();
-  const Mat3d a_hat = SO3d::hat(a_mid_body);
-
   f.block<3, 3>(0, 0) = step_rt;
-  f.block<3, 3>(3, 0) = -r_mid * a_hat * dt_s;
-  f.block<3, 3>(6, 0) = -0.5 * r_mid * a_hat * dt_s * dt_s;
   f.block<3, 3>(6, 3) = Mat3d::Identity() * dt_s;
 
-  // Noise Jacobian wrt [n_g(3), n_a(3)].
+  // Interval-average rate noise [n_g, n_a], with Q_d = Q_c / dt.
   Eigen::Matrix<double, 9, 6> g = Eigen::Matrix<double, 9, 6>::Zero();
   g.block<3, 3>(0, 0) = jr * dt_s;
-  g.block<3, 3>(3, 3) = r_mid * dt_s;
-  g.block<3, 3>(6, 3) = 0.5 * r_mid * dt_s * dt_s;
+  if (noise_.midpoint_covariance) {
+    // A right rotation error at the start reaches the end via step_rt.
+    // Gyro noise also rotates the second endpoint force within this step.
+    const Mat3d end = -0.5 * dt_s * r_k1 * SO3d::hat(a1);
+    f.block<3, 3>(3, 0) = -0.5 * dt_s * r_k * SO3d::hat(a0) + end * step_rt;
+    g.block<3, 3>(3, 0) = end * jr * dt_s;
+    g.block<3, 3>(3, 3) = 0.5 * dt_s * (r_k + r_k1);
+    f.block<3, 3>(6, 0) = (0.5 * dt_s) * f.block<3, 3>(3, 0);
+    g.bottomRows<3>() = (0.5 * dt_s) * g.middleRows<3>(3);
+  } else {
+    const Mat3d r_mid = (delta_r_ * SO3d::exp(0.5 * phi)).matrix();
+    const Mat3d a_hat = SO3d::hat(a_mid_body);
+    f.block<3, 3>(3, 0) = -r_mid * a_hat * dt_s;
+    f.block<3, 3>(6, 0) = -0.5 * r_mid * a_hat * dt_s * dt_s;
+    g.block<3, 3>(3, 3) = r_mid * dt_s;
+    g.block<3, 3>(6, 3) = 0.5 * r_mid * dt_s * dt_s;
+  }
 
   // Discrete noise covariance Q_d = Q_c / dt_s (since g already contains dt_s).
   // Under high-G impacts, high-frequency structural resonance/vibration, or near-saturation
@@ -123,8 +167,7 @@ void ImuPreintegrator::Integrate(const Vec3d& gyro_0, const Vec3d& accel_0, cons
   // visual residuals cannot drag b_g off-center; only inflate strongly on genuine gyro saturation.
   double gyro_dyn_scale =
       1.0 + 0.005 * w_excess * w_excess + std::min(3.0, 2e-6 * jerk_excess * jerk_excess);
-  double accel_dyn_scale =
-      1.0 + 0.04 * a_excess * a_excess + 5e-4 * jerk_excess * jerk_excess;
+  double accel_dyn_scale = 1.0 + 0.04 * a_excess * a_excess + 5e-4 * jerk_excess * jerk_excess;
   // The online high-frequency estimate overlaps with jerk inflation.
   // Use the larger variance, retaining the separate saturation guards.
   if (noise_.adaptive_noise_gain > 0.) {
@@ -273,7 +316,7 @@ Mat9d ImuPreintegrator::SqrtInformation() const {
   // intervals stay numerically well-conditioned without loosening normal IMU accuracy.
   Mat9d reg_cov = cov_;
   reg_cov.block<3, 3>(0, 0) += Mat3d::Identity() * 1e-8;  // >= 0.1 mrad
-  constexpr double velocity_variance = 1e-6;  // 1 mm/s standard deviation
+  constexpr double velocity_variance = 1e-6;              // 1 mm/s standard deviation
   reg_cov.block<3, 3>(3, 3) += Mat3d::Identity() * velocity_variance;
   if (noise_.integrated_velocity_floor && dt_sum_ > 1e-6) {
     // Model the same endpoint velocity floor as white acceleration integrated
