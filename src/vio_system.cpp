@@ -503,7 +503,7 @@ std::optional<SE3d> StereoInertialVio::TryRelocalizeFromLastKeyframe(const cv::M
 
 VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageTrace* trace) {
   if (trace)
-    *trace = {};
+    trace->Clear();
   std::lock_guard<std::mutex> lock(mutex_);
 
   // Align hardware timestamp to exposure midpoint when per-frame exposure duration is supplied

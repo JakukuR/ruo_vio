@@ -83,6 +83,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.imu.gyro_random_walk = imu["gyro_random_walk"].as<double>(cfg.imu.gyro_random_walk);
     cfg.imu.accel_random_walk = imu["accel_random_walk"].as<double>(cfg.imu.accel_random_walk);
     cfg.imu.reject_impulses = imu["reject_impulses"].as<bool>(false);
+    cfg.imu.integrated_velocity_floor = imu["integrated_velocity_floor"].as<bool>(false);
     cfg.imu.adaptive_noise_gain = imu["adaptive_noise_gain"].as<double>(0.);
     cfg.imu.adaptive_notch = imu["adaptive_notch"].as<bool>(false);
     cfg.imu.max_angular_accel_radps2 =
@@ -221,6 +222,7 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
     cfg.backend.optimize_host_bearing = be["optimize_host_bearing"].as<bool>(false);
     cfg.backend.conditional_marginalization = be["conditional_marginalization"].as<bool>(false);
     cfg.backend.refresh_stationary_anchor = be["refresh_stationary_anchor"].as<bool>(false);
+    cfg.backend.coupled_static_prior = be["coupled_static_prior"].as<bool>(false);
     cfg.backend.inverse_depth = be["inverse_depth"].as<bool>(false);
     cfg.backend.fej = be["fej"].as<bool>(false);
     cfg.backend.depth_uncertainty_gain = be["depth_uncertainty_gain"].as<double>(0.);

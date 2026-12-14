@@ -50,6 +50,8 @@ struct ImuNoiseConfig {
   double adaptive_noise_gain = 0.;  // 0 disables online variance feedback, 1 uses full gain.
   double max_angular_accel_radps2 = 240.;
   double max_jerk_mps3 = 4400.;
+  // Integrate the velocity regularizer into position over the same interval.
+  bool integrated_velocity_floor = false;
 };
 
 enum class FrontendMode : uint8_t {
@@ -122,6 +124,8 @@ struct BackendConfig {
   bool conditional_marginalization = false;
   // Refresh the stereo anchor at the last stationary exposure, even with fixed td.
   bool refresh_stationary_anchor = false;
+  // Model static tilt and transverse accelerometer bias as a joint observation.
+  bool coupled_static_prior = false;
   bool inverse_depth = false, fej = false, estimate_td = false;
   double depth_uncertainty_gain = 0.;  // Right-camera variance inflation for weak disparity.
   int min_rehost_keyframes = 0;  // 0 disables retaining mature tracks across oldest KF removal.

@@ -290,6 +290,7 @@ class SlidingWindowSmoother {
 
   [[nodiscard]] SmootherSnapshot CaptureSnapshot() const;
   void RestoreSnapshot(SmootherSnapshot&& snap);
+  void ProbeFactors(SmootherSnapshot&& input, StageTrace& trace) const;
   void ResetPriorToFrontAnchor();
   [[nodiscard]] double ComputeLatestPointInfoMinEig() const;
   [[nodiscard]] double EvaluateLatestEdgeChi2() const;

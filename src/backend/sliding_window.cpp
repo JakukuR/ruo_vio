@@ -80,6 +80,8 @@ SlidingWindowSmoother::SlidingWindowSmoother(const BackendConfig& backend_cfg,
   if (backend_cfg_.optimize_host_bearing &&
       (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td))
     throw std::invalid_argument("Free host bearing requires inverse depth and fixed time offset");
+  if (backend_cfg_.coupled_static_prior && (!backend_cfg_.use_imu || !backend_cfg_.fej))
+    throw std::invalid_argument("Coupled static prior requires IMU and FEJ");
   if (backend_cfg_.conditional_marginalization &&
       (!backend_cfg_.inverse_depth || backend_cfg_.estimate_td ||
        rig_cfg_.left.line_readout_time_s > 0 || rig_cfg_.right.line_readout_time_s > 0))
@@ -3759,7 +3761,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
                                           StageTrace* trace) {
   const auto t0 = std::chrono::steady_clock::now();
   if (trace) {
-    *trace = {};
+    trace->Clear();
     trace->matches = flow.features;
   }
   VioEstimate est;
@@ -3954,6 +3956,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     trace->anchor_velocity = prev_kf.velocity_w;
     trace->anchor_bias = prev_kf.bias;
     trace->predicted = curr.t_w_b;
+    trace->predicted_velocity = curr.velocity_w;
     for (const auto& kf : window_)
       trace->history.push_back({kf.timestamp_ns, kf.t_w_b, kf.t_w_b});
   }
@@ -3994,6 +3997,9 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     for (size_t i = 0; i + 1 < window_.size(); ++i)
       before.push_back(window_[i].t_w_b.translation());
   }
+  std::optional<SmootherSnapshot> probe_input;
+  if (trace && trace->probe_factors && !curr_stationary && backend_cfg_.enable_lm)
+    probe_input = CaptureSnapshot();
   Mat6d pose_cov = Mat6d::Identity() * 1e-4;
   SolveWindow(&pose_cov, trace);
 
@@ -4020,6 +4026,9 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   const KeyframeState& solved = window_.back();
   const bool is_kf = (solved.is_stationary && !prev_kf_stationary) || ShouldBeKeyframe(flow) ||
                      solved.edge_factor_from_prev.valid;
+
+  if (probe_input && is_kf)
+    ProbeFactors(std::move(*probe_input), *trace);
 
   // Read-only visual reprojection error telemetry for the solved frame (zero effect on solver).
   {
@@ -4059,6 +4068,14 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   est.bias = solved.bias;
   est.pose_covariance = pose_cov;
   est.is_keyframe = is_kf;
+  if (is_kf && window_.size() >= 2) {
+    const auto& anchor = window_[window_.size() - 2];
+    if (anchor.timestamp_ns < solved.timestamp_ns) {
+      est.keyframe_motion =
+          KeyframeMotion{anchor.timestamp_ns, anchor.t_w_b.inverse() * solved.t_w_b,
+                         anchor.t_w_b.so3().inverse() * (solved.velocity_w - anchor.velocity_w)};
+    }
+  }
   est.is_stationary = solved.is_stationary;
   est.median_flow_px = flow.median_flow_px;
   est.edge_aligned = solved.edge_factor_from_prev.valid;

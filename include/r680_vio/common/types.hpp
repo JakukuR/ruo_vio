@@ -172,6 +172,15 @@ struct EdgePoseFactor {
   int num_inliers = 0;
 };
 
+// A local increment from a single solve. The previous window state may
+// already have been revised since publication. Use its stamp, not the last
+// image stamp. These increments are not a replacement for global odometry.
+struct KeyframeMotion {
+  TimestampNs previous_ns = 0;
+  SE3d t_previous_current;  // Maps current body coordinates to previous body coordinates.
+  Vec3d delta_velocity_previous = Vec3d::Zero();  // (v_current - v_previous) in previous body.
+};
+
 struct VioEstimate {
   TimestampNs timestamp_ns = 0;
   FrameId frame_id = 0;
@@ -219,6 +228,10 @@ struct VioEstimate {
   double median_flow_px = -1.0;
   double frontend_ms = 0.0;
   double backend_ms = 0.0;
+
+  // Present only for solved keyframes with an earlier anchor in this window.
+  // pose_covariance describes t_w_b and does not apply to this increment.
+  std::optional<KeyframeMotion> keyframe_motion;
 
   [[nodiscard]] SE3d MapPose() const noexcept { return t_map_odom * t_w_b; }
 };

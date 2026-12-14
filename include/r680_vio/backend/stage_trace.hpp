@@ -7,6 +7,22 @@ namespace r680_vio {
 // An optional, caller-owned snapshot of ONE update. No reference trajectory
 // enters the estimator. States refer to the same local odometry coordinates.
 struct StageTrace {
+  // Debug-only. Re-solve a cloned LM window with one factor change at a time.
+  bool probe_factors = false;
+  void Clear() {
+    const bool enabled = probe_factors;
+    *this = {};
+    probe_factors = enabled;
+  }
+  struct Trial {
+    const char* name;
+    SE3d anchor, current;
+    Vec3d velocity, anchor_velocity;
+    ImuBias bias;
+    int accepted;
+  };
+  std::vector<Trial> trials;
+  Vec3d predicted_velocity = Vec3d::Zero();
   struct Knot {
     TimestampNs stamp;
     SE3d before, after;

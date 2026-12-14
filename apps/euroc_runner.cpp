@@ -194,7 +194,8 @@ int main(int argc, char** argv) try {
                  " [--hfnet-search-radius <px>] [--start-frame <N>] [--inject-bad-frame <N>]"
                  " [--light-stress] [--edge-mode off|adaptive|always] [--no-imu]"
                  " [--enable-hybrid] [--enable-loop] [--hfnet-model <path>] [--out-loop-tum "
-                 "<path>] [--out-imu-tum <100hz.tum>] [--stage-trace <prefix>] [--out-velocity "
+                 "<path>] [--out-imu-tum <100hz.tum>] [--stage-trace <prefix>] [--probe-factors] "
+                 "[--out-kf-motion <csv>] [--out-velocity "
                  "<csv>] [--enable-lm] [--inverse-depth] [--fej] "
                  "[--estimate-td | --hold-td-at-nominal] [--dt-covariance] [--diag]\n";
     return 2;
@@ -206,7 +207,8 @@ int main(int argc, char** argv) try {
   std::string out_loop_path;
   std::string out_map_path;
   std::string stage_prefix;
-  std::string velocity_path;
+  bool probe_factors = false;
+  std::string velocity_path, motion_path;
   std::string imu_tum_path;
   bool light_stress = false;
   bool verbose_diag = false;
@@ -314,8 +316,12 @@ int main(int argc, char** argv) try {
       out_map_path = argv[++i];
     } else if (arg == "--out-imu-tum" && i + 1 < argc) {
       imu_tum_path = argv[++i];
+    } else if (arg == "--probe-factors") {
+      probe_factors = true;
     } else if (arg == "--stage-trace" && i + 1 < argc) {
       stage_prefix = argv[++i];
+    } else if (arg == "--out-kf-motion" && i + 1 < argc) {
+      motion_path = argv[++i];
     } else if (arg == "--out-velocity" && i + 1 < argc) {
       velocity_path = argv[++i];
     } else if (arg == "--edge-mode" && i + 1 < argc) {
@@ -342,10 +348,14 @@ int main(int argc, char** argv) try {
     cv::setRNGSeed(rng_seed);
   }
   r680_vio::StereoInertialVio vio(config);
-  r680_vio::StageWriter stages(stage_prefix);
+  if (probe_factors &&
+      (stage_prefix.empty() || !(config.backend.enable_lm || config.backend.inverse_depth ||
+                                 config.backend.fej || config.backend.estimate_td)))
+    throw std::invalid_argument("--probe-factors requires --stage-trace and LM");
+  r680_vio::StageWriter stages(stage_prefix, probe_factors);
   std::optional<r680_vio::StageTrace> trace;
   if (!stage_prefix.empty())
-    trace.emplace();
+    trace.emplace().probe_factors = probe_factors;
   std::ofstream tum(out_path);
   std::ofstream map_tum;
   if (!out_map_path.empty()) {
@@ -371,6 +381,13 @@ int main(int argc, char** argv) try {
     }
   };
   std::ofstream velocity;
+  std::ofstream motion;
+  if (!motion_path.empty()) {
+    motion.open(motion_path);
+    if (!motion)
+      throw std::runtime_error("Cannot open keyframe motion trace");
+    motion << "segment,previous_ns,ns,x,y,z,qx,qy,qz,qw,dvx,dvy,dvz\n" << std::setprecision(17);
+  }
   if (!velocity_path.empty()) {
     velocity.open(velocity_path);
     if (!velocity) {
@@ -575,6 +592,17 @@ int main(int argc, char** argv) try {
       }
     }
     if (est.valid_output) {
+      if (motion.is_open() && est.keyframe_motion) {
+        const auto& m = *est.keyframe_motion;
+        const auto& p = m.t_previous_current.translation();
+        const auto q = m.t_previous_current.unit_quaternion();
+        const auto& dv = m.delta_velocity_previous;
+        motion << est.segment_id << ',' << m.previous_ns << ',' << est.timestamp_ns << ',' << p.x()
+               << ',' << p.y() << ',' << p.z() << ',' << q.x() << ',' << q.y() << ',' << q.z()
+               << ',' << q.w() << ',' << dv.x() << ',' << dv.y() << ',' << dv.z() << '\n';
+        if (!motion)
+          throw std::runtime_error("Keyframe motion write failed");
+      }
       if (velocity.is_open()) {
         velocity << fi << ',' << est.timestamp_ns << ',' << est.velocity_w.x() << ','
                  << est.velocity_w.y() << ',' << est.velocity_w.z() << ',' << est.recovered_tracks

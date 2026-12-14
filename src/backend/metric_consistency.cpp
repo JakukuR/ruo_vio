@@ -4,10 +4,17 @@
 #include <cmath>
 
 #include "r680_vio/backend/revision_weights.hpp"
+#include "r680_vio/backend/static_prior.hpp"
 
 namespace r680_vio {
 
 void SlidingWindowSmoother::ApplyGravityPrior(bool from_motion) {
+  if (backend_cfg_.coupled_static_prior && !from_motion) {
+    const Vec3d up = window_.front().t_w_b.so3().inverse() * (-gravity_w_.normalized());
+    const auto joint =
+        detail::StaticTiltJacobian(up, gravity_w_.norm(), prior_sqrt_info_.block<3, 3>(3, 3));
+    prior_sqrt_info_.block<3, 3>(3, 12) = joint;
+  }
   const double sigma = backend_cfg_.gravity_alignment_sigma_mps2;
   if (sigma == 0. || from_motion || !backend_cfg_.use_imu)
     return;

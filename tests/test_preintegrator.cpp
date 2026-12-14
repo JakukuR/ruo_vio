@@ -8,6 +8,31 @@
 namespace r680_vio {
 namespace {
 
+TEST(ImuPreintegratorTest, IntegratedFloorIsPositiveAndWhitensVelocityPositionJointly) {
+  ImuNoiseConfig noise;
+  noise.integrated_velocity_floor = true;
+  for (const int count : {1, 10, 20, 80}) {
+    ImuPreintegrator pre(noise, ImuBias{});
+    const Vec3d w(.2, -.5, .1), a(.1, 1., 9.5);
+    for (int i = 0; i < count; ++i)
+      pre.Integrate(w, a, w, a, .005);
+    const double t = pre.TotalDt();
+    Mat9d expected = pre.Covariance();
+    expected.block<3, 3>(0, 0).diagonal().array() += 1e-8;
+    // Simpson integration is exact for the quadratic covariance integrand.
+    for (double u : {0., .5, 1.}) {
+      Eigen::Matrix<double, 9, 3> g = Eigen::Matrix<double, 9, 3>::Zero();
+      g.block<3, 3>(3, 0).setIdentity();
+      g.block<3, 3>(6, 0) = t * (1. - u) * Mat3d::Identity();
+      expected += (u == .5 ? 4. : 1.) / 6. * 1e-6 * g * g.transpose();
+    }
+    const Mat9d wht = pre.SqrtInformation();
+    EXPECT_LT((wht * expected * wht.transpose() - Mat9d::Identity()).norm(), 1e-10);
+  }
+  ImuPreintegrator empty(noise, ImuBias{});
+  EXPECT_TRUE(empty.SqrtInformation().allFinite());
+}
+
 TEST(ImuPreintegratorTest, ExactMotionAndBiasJacobians) {
   ImuNoiseConfig noise;
   ImuBias lin_bias;

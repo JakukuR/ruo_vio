@@ -8,6 +8,10 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 SWITCHES = {
     "base": None,
+    "off": None,
+    "probe": None,
+    "coupled": "coupled_static_prior",
+    "integrated": "integrated_velocity_floor",
     "bearing": "optimize_host_bearing",
     "qr": "conditional_marginalization",
     "refresh": "refresh_stationary_anchor",
@@ -28,6 +32,8 @@ def configuration(variant):
         return text
     # Preserve the frozen rig and every other setting byte for byte.
     marker = "  mode: hf_direct\n" if variant == "subpx" else "  inverse_depth: true\n"
+    if variant == "integrated":
+        marker = "imu:\n"
     if text.count(marker) != 1 or switch + ":" in text:
         raise ValueError("Baseline changed, check switches before running")
     return text.replace(marker, marker + f"  {switch}: true\n")
@@ -39,7 +45,9 @@ def main():
     parser.add_argument("--runner", type=Path, default=ROOT / "build/r680_vio_euroc_runner")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="New results directory")
-    parser.add_argument("--variants", choices=SWITCHES, nargs="+", default=list(SWITCHES))
+    parser.add_argument(
+        "--variants", choices=SWITCHES, nargs="+", default=["base", "bearing", "qr", "refresh", "subpx"]
+    )
     parser.add_argument(
         "--modes", choices=MODES, nargs="+", default=["normal", "timing", "light", "black"]
     )
@@ -70,6 +78,12 @@ def main():
                         args.model,
                         *MODES[mode],
                     ]
+                    if mode == "timing":
+                        cmd.extend(["--out-kf-motion", prefix.with_suffix(".motion.csv")])
+                    if variant == "off":
+                        cmd.extend(["--edge-mode", "off"])
+                    if variant == "probe" and mode == "normal":
+                        cmd.append("--probe-factors")
                     if mode == "normal":
                         cmd += ["--stage-trace", prefix]
                     with prefix.with_suffix(".log").open("x") as log:

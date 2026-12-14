@@ -10,6 +10,7 @@
 #include "r680_vio/backend/revision_weights.hpp"
 #include "r680_vio/backend/safety_guard.hpp"
 #include "r680_vio/backend/sliding_window.hpp"
+#include "r680_vio/backend/static_prior.hpp"
 #include "r680_vio/common/camera_model.hpp"
 #include "r680_vio/common/config.hpp"
 #include "r680_vio/common/patch_noise.hpp"
@@ -173,6 +174,8 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
   // Run 25 stereo frames at 10 Hz (2.5 seconds -> 1.5 m forward + 0.375 m vertical climb)
   // with 200 Hz IMU samples, exercising window sliding & QR marginalization!
   StageTrace trace;
+  trace.probe_factors = be_cfg.coupled_static_prior;
+  int probe_count = 0;
   int conditional_rows = 0;
   double max_shift = 0.;
   double max_pos_err = 0.0;
@@ -198,8 +201,27 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
     const TimestampNs ts_curr = static_cast<TimestampNs>(std::llround(t_curr * kSecToNs));
     const auto flow = observe_frame(t_curr, ts_curr);
-    const auto est = smoother.Update(flow, imus, std::nullopt, std::nullopt, false, {},
-                                     be_cfg.conditional_marginalization ? &trace : nullptr);
+    const auto est = smoother.Update(
+        flow, imus, std::nullopt, std::nullopt, false, {},
+        (be_cfg.conditional_marginalization || trace.probe_factors) ? &trace : nullptr);
+    if (be_cfg.coupled_static_prior && est.is_keyframe && !est.is_stationary) {
+      ASSERT_GE(trace.trials.size(), 4u);
+      const auto& trial = trace.trials.front();
+      EXPECT_STREQ(trial.name, "control");
+      EXPECT_LT((trial.current.inverse() * trace.solved).log().norm(), 1e-9);
+      EXPECT_LT((trial.velocity - est.velocity_w).norm(), 1e-9);
+      EXPECT_EQ(trial.accepted, trace.accepted);
+      ASSERT_TRUE(est.keyframe_motion.has_value());
+      const auto& motion = *est.keyframe_motion;
+      EXPECT_EQ(motion.previous_ns, trace.anchor_ns);
+      EXPECT_LT((trial.current.inverse() * trial.anchor * motion.t_previous_current).log().norm(),
+                1e-9);
+      EXPECT_LT((trial.anchor.so3() * motion.delta_velocity_previous + trial.anchor_velocity -
+                 trial.velocity)
+                    .norm(),
+                1e-9);
+      ++probe_count;
+    }
     if (be_cfg.conditional_marginalization) {
       EXPECT_EQ(trace.matches.size(), flow.features.size());
       EXPECT_LE(trace.history.size(), static_cast<size_t>(be_cfg.window_size));
@@ -249,6 +271,9 @@ void CheckNonFlatConvergence(bool enable_lm, bool hosted = false, bool fej = fal
 
   if (be_cfg.height_revision_gain || be_cfg.scale_revision_gain) {
     EXPECT_GT(max_shift, 1e-6);
+  }
+  if (be_cfg.coupled_static_prior) {
+    EXPECT_GT(probe_count, 0);
   }
   if (be_cfg.conditional_marginalization) {
     EXPECT_GT(conditional_rows, 0);
@@ -714,6 +739,28 @@ TEST(VioPipelineTest, ConditionalMarginalizationPreservesGauge) {
   EXPECT_THROW((SlidingWindowSmoother(cfg, rolling, ImuNoiseConfig{})), std::invalid_argument);
 }
 
+TEST(VioPipelineTest, StaticForceJacobianPreservesUnobservableDirections) {
+  const Vec3d up = Vec3d(.5, -.1, -.7).normalized();
+  const Mat3d root = 100. * (Mat3d::Identity() - up * up.transpose());
+  const Mat3d j = detail::StaticTiltJacobian(up, kGravityMagnitude, root);
+  EXPECT_LT((j * up).norm(), 1e-12);
+  EXPECT_LT((root * up).norm(), 1e-12);
+  // A change in orientation and compensating transverse bias leave the
+  // measured force fixed. Use the nonlinear model to check the sign.
+  const Vec3d dtheta(2e-6, -1e-6, 3e-6);
+  const Vec3d db = kGravityMagnitude * (up - SO3d::exp(-dtheta) * up);
+  EXPECT_LT((root * dtheta + j * db).norm(), 1e-9);
+  EXPECT_GT((root * dtheta).norm(), 1e-4);
+}
+
+TEST(VioPipelineTest, CoupledStaticPriorPreservesGaugeDuringMarginalization) {
+  BackendConfig cfg;
+  cfg.coupled_static_prior = true;
+  EXPECT_THROW((SlidingWindowSmoother(cfg, StereoRigConfig{}, ImuNoiseConfig{})),
+               std::invalid_argument);
+  CheckNonFlatConvergence(true, true, true, false, 0., true, true, cfg);
+}
+
 void CheckStationaryAnchor(bool estimate_td) {
   StereoRigConfig rig;
   rig.left.model = CameraModelType::kPinholeRadTan;
@@ -755,6 +802,8 @@ void CheckStationaryAnchor(bool estimate_td) {
   };
   early.Initialize(0, SO3d(), {}, observe(0, true));
   recent.Initialize(0, SO3d(), {}, observe(0, false));
+  StageTrace trace;
+  trace.probe_factors = true;
   for (int k = 1; k <= 5; ++k) {
     std::vector<ImuSample> imu;
     for (int i = 0; i <= 10; ++i) {
@@ -763,12 +812,16 @@ void CheckStationaryAnchor(bool estimate_td) {
       sample.accel_mps2 = Vec3d(k == 5 ? 2.0 : 0.0, 0, kGravityMagnitude);
       imu.push_back(sample);
     }
-    StageTrace trace;
     auto a = early.Update(observe(k, false), imu, std::nullopt, std::nullopt, false, {}, &trace);
     auto b = recent.Update(observe(k, false), imu, std::nullopt);
     ASSERT_TRUE(a.valid_output && b.valid_output);
     ASSERT_EQ(a.is_stationary, k < 5);
     ASSERT_EQ(b.is_stationary, k < 5);
+    EXPECT_TRUE(trace.probe_factors);
+    if (!a.is_keyframe) {
+      EXPECT_TRUE(trace.trials.empty());
+      EXPECT_FALSE(a.keyframe_motion.has_value());
+    }
     if (k == 5) {
       EXPECT_EQ(trace.anchor_exposure_ns, 4 * period);
       EXPECT_EQ(trace.anchor_ns, trace.anchor_exposure_ns);

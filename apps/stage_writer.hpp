@@ -13,9 +13,17 @@ namespace r680_vio {
 // copies observations, so latency benchmarks should still run without it.
 class StageWriter {
  public:
-  explicit StageWriter(const std::string& prefix) {
+  explicit StageWriter(const std::string& prefix, bool probe = false) {
     if (prefix.empty())
       return;
+    if (probe) {
+      trials_.open(prefix + ".trials.csv");
+      if (!trials_)
+        throw std::runtime_error("Unable to open factor probes for " + prefix);
+      trials_ << std::setprecision(16)
+              << "ns,trial,accepted,ax,ay,az,aqx,aqy,aqz,aqw,bx,by,bz,bqx,bqy,bqz,bqw,"
+                 "vx,vy,vz,avx,avy,avz,bgx,bgy,bgz,bax,bay,baz\n";
+    }
     frames_.open(prefix + ".frames.csv");
     history_.open(prefix + ".history.csv");
     matches_.open(prefix + ".matches.csv");
@@ -27,7 +35,7 @@ class StageWriter {
     for (auto prefix_name : {"anchor", "imu", "seed", "solve", "out"})
       for (auto key : {"x", "y", "z", "qx", "qy", "qz", "qw"})
         frames_ << ',' << prefix_name << '_' << key;
-    for (auto key : {"av", "abg", "aba", "v", "bg", "ba"})
+    for (auto key : {"av", "abg", "aba", "v", "bg", "ba", "pred_v"})
       for (auto axis : {"x", "y", "z"})
         frames_ << ',' << key << '_' << axis;
     frames_ << '\n';
@@ -47,9 +55,21 @@ class StageWriter {
     for (const auto* pose : {&t.anchor, &t.predicted, &t.seed, &t.solved, &e.t_w_b})
       Pose(frames_, *pose);
     for (const auto* v : {&t.anchor_velocity, &t.anchor_bias.gyro, &t.anchor_bias.accel,
-                          &e.velocity_w, &e.bias.gyro, &e.bias.accel})
+                          &e.velocity_w, &e.bias.gyro, &e.bias.accel, &t.predicted_velocity})
       Vector(frames_, *v);
     frames_ << '\n';
+    for (const auto& trial : t.trials) {
+      trials_ << e.timestamp_ns << ',' << trial.name << ',' << trial.accepted;
+      Pose(trials_, trial.anchor);
+      Pose(trials_, trial.current);
+      Vector(trials_, trial.velocity);
+      Vector(trials_, trial.anchor_velocity);
+      Vector(trials_, trial.bias.gyro);
+      Vector(trials_, trial.bias.accel);
+      trials_ << '\n';
+    }
+    if (!t.trials.empty() && !trials_)
+      throw std::runtime_error("Factor probe write failed");
     for (const auto& knot : t.history) {
       history_ << e.timestamp_ns << ',' << knot.stamp;
       Pose(history_, knot.before);
@@ -65,7 +85,7 @@ class StageWriter {
   }
 
  private:
-  std::ofstream frames_, history_, matches_;
+  std::ofstream frames_, history_, matches_, trials_;
   static void Vector(std::ostream& out, const Vec3d& v) {
     out << ',' << v.x() << ',' << v.y() << ',' << v.z();
   }

@@ -273,8 +273,19 @@ Mat9d ImuPreintegrator::SqrtInformation() const {
   // intervals stay numerically well-conditioned without loosening normal IMU accuracy.
   Mat9d reg_cov = cov_;
   reg_cov.block<3, 3>(0, 0) += Mat3d::Identity() * 1e-8;  // >= 0.1 mrad
-  reg_cov.block<3, 3>(3, 3) += Mat3d::Identity() * 1e-6;  // >= 1 mm/s
-  reg_cov.block<3, 3>(6, 6) += Mat3d::Identity() * 1e-7;  // >= 0.3 mm
+  constexpr double velocity_variance = 1e-6;  // 1 mm/s standard deviation
+  reg_cov.block<3, 3>(3, 3) += Mat3d::Identity() * velocity_variance;
+  if (noise_.integrated_velocity_floor && dt_sum_ > 1e-6) {
+    // Model the same endpoint velocity floor as white acceleration integrated
+    // over this interval. Integrating [1, T-t] [1, T-t]^T with spectral
+    // density velocity_variance/T gives the VP cross term and PP block.
+    const double cross = velocity_variance * dt_sum_ * .5;
+    reg_cov.block<3, 3>(3, 6).diagonal().array() += cross;
+    reg_cov.block<3, 3>(6, 3).diagonal().array() += cross;
+    reg_cov.block<3, 3>(6, 6).diagonal().array() += velocity_variance * dt_sum_ * dt_sum_ / 3.;
+  } else {
+    reg_cov.block<3, 3>(6, 6) += Mat3d::Identity() * 1e-7;
+  }
   Eigen::LLT<Mat9d> llt(reg_cov);
   if (llt.info() != Eigen::Success) {
     return Mat9d::Identity() * 10.0;
