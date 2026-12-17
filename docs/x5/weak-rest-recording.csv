@@ -1,0 +1,9 @@
+case,identical,old_init_s,old_lost,old_startup_mm,old_outbound_mm,old_park_mm,old_return_mm,old_final_park_mm,old_end_error_mm,new_init_s,new_lost,new_startup_mm,new_outbound_mm,new_park_mm,new_return_mm,new_final_park_mm,new_end_error_mm
+recording_1.0,1,0.049,0,0.0,,,,,,0.049,0,0.0,,,,,
+recording_0.2,1,0.049,0,0.0,,,,,,0.049,0,0.0,,,,,
+recording_0.08,1,,247,,,,,,,,247,,,,,,
+recording_0.03,1,,247,,,,,,,,247,,,,,,
+cold_recording_1.0,1,0.489,0,0.0,,,,,,0.489,0,0.0,,,,,
+cold_recording_0.2,1,0.489,0,0.0,,,,,,0.489,0,0.0,,,,,
+cold_recording_0.08,1,,227,,,,,,,,227,,,,,,
+cold_recording_0.03,1,,227,,,,,,,,227,,,,,,

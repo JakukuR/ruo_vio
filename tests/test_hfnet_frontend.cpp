@@ -591,6 +591,42 @@ TEST(HfNetFrontendTest, ConstantTurnIsNotStaticGyroBias) {
   EXPECT_FALSE(init.TryInitialize().initialized);
 }
 
+TEST(HfNetFrontendTest, DelayedStereoRevisesThePredictionAnchorAtTheSameImuTime) {
+  VioConfig c;
+  c.rig = MakeTestRig();
+  c.guard.min_visual_features = 0;
+  c.edge_aligner.mode = EdgeAlignerMode::kOff;
+  StereoInertialVio vio(c);
+  const TimestampNs base = 1000000000;
+  const Vec3d g(0, 0, kGravityMagnitude);
+  for (int i = -110; i <= 0; ++i)
+    vio.PushImu({base + i * 5000000LL, Vec3d::Zero(), g});
+  cv::Mat black = cv::Mat::zeros(200, 320, CV_8U);
+  const auto first = vio.PushStereo({base + 2000000, black, black});
+  ASSERT_TRUE(first.valid_output);
+  for (int i = 1; i <= 30; ++i)
+    vio.PushImu({base + i * 5000000LL, Vec3d::Zero(), g + Vec3d(.1, 0, 0)});
+  const auto old = vio.PredictLatestOdometry();
+  ASSERT_TRUE(old);
+  EXPECT_EQ(old->anchor_timestamp_ns, first.timestamp_ns);
+
+  // A late rest update corrects the velocity, leaving the IMU tail unchanged.
+  const auto revised = vio.PushStereo({base + 52000000, black, black});
+  ASSERT_TRUE(revised.valid_output);
+  const auto now = vio.PredictLatestOdometry();
+  const auto full = vio.PredictOdometry(old->timestamp_ns);
+  ASSERT_TRUE(now && full);
+  EXPECT_EQ(now->anchor_timestamp_ns, revised.timestamp_ns);
+  EXPECT_EQ(full->anchor_timestamp_ns, revised.timestamp_ns);
+  EXPECT_EQ(now->timestamp_ns, old->timestamp_ns);
+  EXPECT_GT((old->velocity_w - now->velocity_w).norm(), 1e-3);
+  EXPECT_LT((now->velocity_w - full->velocity_w).norm(), 1e-10);
+  EXPECT_LT((now->t_w_b.inverse() * full->t_w_b).log().norm(), 1e-10);
+  EXPECT_FALSE(vio.PredictOdometry(first.timestamp_ns));
+  vio.Reset();
+  EXPECT_FALSE(vio.PredictLatestOdometry());
+}
+
 TEST(HfNetFrontendTest, PredictionRejectsGapsAndMatchesIncrementalInterpolation) {
   VioConfig c;
   c.rig = MakeTestRig();
@@ -889,6 +925,213 @@ TEST(HfNetFrontendTest, ConsistencyRejectsCoherentLocalMotionButNotWholeImageMot
       EXPECT_GE(next.num_temporal_inliers, 30);
     }
   }
+}
+
+
+namespace {
+struct CabinStream {
+  cv::Mat wall = cv::Mat(200, 360, CV_8UC1);
+  cv::Mat blank = cv::Mat::zeros(200, 360, CV_8U);
+  TimestampNs start = 1000000000;
+  int sample = -110;
+  VioConfig cfg;
+  CabinStream() {
+    cfg.rig = MakeTestRig();
+    cfg.frontend.mode = FrontendMode::kHfDirect;
+    cfg.frontend.max_features = 100;
+    cfg.frontend.min_feature_dist_px = 12;
+    cfg.frontend.direct_interval = 3;
+    cfg.edge_aligner.mode = EdgeAlignerMode::kOff;
+    cfg.backend.enable_local_map_reproj = false;
+    cfg.backend.estimate_td = false;
+    cfg.backend.hold_confirmed_rest = true;
+    cfg.backend.enable_lm = true;
+    cv::RNG rng(823);
+    rng.fill(wall, cv::RNG::UNIFORM, 0, 255);
+    for (int j = 0; j < 180; ++j)
+      cv::rectangle(
+          wall, {rng.uniform(0, 340), rng.uniform(0, 180), rng.uniform(6, 24), rng.uniform(6, 24)},
+          cv::Scalar(rng.uniform(0, 2) * 255), cv::FILLED);
+    cv::GaussianBlur(wall, wall, {5, 5}, 1.);
+  }
+  VioEstimate Push(StereoInertialVio& vio, int k, bool black = false, double speed = .8,
+                   int launch_sample = 400) {
+    for (; sample <= 10 * k; ++sample) {
+      const int j = sample - launch_sample;
+      const double a = speed * ((j > 0 && j <= 200) - (j > 600 && j <= 800));
+      vio.PushImu({start + sample * 5000000LL, Vec3d::Zero(), {0, -kGravityMagnitude - a, 0}});
+    }
+    const auto& img = black ? blank : wall;
+    return vio.PushStereo(
+        {start + k * 50000000LL, img(cv::Rect(5, 0, 320, 200)), img(cv::Rect(15, 0, 320, 200))});
+  }
+};
+}  // namespace
+
+TEST(HfNetFrontendTest, CabinShadowSeesBlindFacingRideWithoutChangingOdometry) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP();
+  CabinStream a, b;
+  a.cfg.loop_closure.onnx_model_path = b.cfg.loop_closure.onnx_model_path = path;
+  b.cfg.elevator.mode = ElevatorMode::kShadow;
+  StereoInertialVio raw(a.cfg), shadow(b.cfg);
+  bool entered = false, stopped = false;
+  for (int i = 0; i <= 150; ++i) {
+    const auto x = a.Push(raw, i), y = b.Push(shadow, i);
+    EXPECT_EQ(x.valid_output, y.valid_output);
+    EXPECT_TRUE(x.t_w_b.matrix().isApprox(y.t_w_b.matrix(), 1e-10));
+    const auto s = shadow.LatestCabin();
+    if (s.event == CabinEvent::kEnter) {
+      EXPECT_GT(i, 40);
+      EXPECT_LT(i, 60);
+      entered = true;
+    }
+    if (s.height_m) {
+      EXPECT_GT(i, 120);
+      EXPECT_NEAR(*s.height_m, 2.4, .08);
+      stopped = true;
+    }
+  }
+  EXPECT_TRUE(entered);
+  EXPECT_TRUE(stopped);
+  shadow.Reset();
+  EXPECT_EQ(shadow.LatestCabin().event, CabinEvent::kNone);
+}
+
+TEST(HfNetFrontendTest, CabinWithoutEnoughRestDoesNotTreatBrakingAsLaunch) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP();
+  CabinStream b;
+  b.cfg.loop_closure.onnx_model_path = path;
+  b.cfg.elevator.mode = ElevatorMode::kRelative;
+  StereoInertialVio vio(b.cfg);
+  // Launch before a full second of stationary observations is available.
+  // During the following coast, image and IMU alone look just like rest.
+  for (int i = 0; i <= 130; ++i) {
+    const auto est = b.Push(vio, i, false, .8, 180);
+    if (i == 18) {
+      ASSERT_TRUE(est.valid_output);
+    }
+    ASSERT_NE(vio.LatestCabin().event, CabinEvent::kEnter) << i;
+  }
+}
+
+TEST(HfNetFrontendTest, CabinRelativeCorrectsTheCandidateWindowAndKeepsPredictionsLocal) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP();
+  CabinStream b;
+  b.cfg.loop_closure.onnx_model_path = path;
+  b.cfg.elevator.mode = ElevatorMode::kRelative;
+  StereoInertialVio vio(b.cfg);
+  SE3d start;
+  bool confirmed = false;
+  for (int i = 0; i <= 150; ++i) {
+    auto est = b.Push(vio, i);
+    if (i == 40) {
+      ASSERT_TRUE(est.valid_output);
+      start = est.t_w_b;
+    }
+    auto state = vio.LatestCabin();
+    if (state.event == CabinEvent::kEnter) {
+      confirmed = true;
+      auto history = vio.TakeCabinRevisions();
+      ASSERT_GE(history.size(), 5u);
+      EXPECT_EQ(history.front().timestamp_ns, b.start + 41 * 50000000LL);
+      EXPECT_EQ(history.back().timestamp_ns, est.timestamp_ns - 50000000LL);
+      for (const auto& rev : history) {
+        EXPECT_TRUE(rev.valid_output);
+        EXPECT_LT((rev.t_w_b.translation() - start.translation()).norm(), .01);
+      }
+      EXPECT_TRUE(vio.TakeCabinRevisions().empty());
+    }
+    if (confirmed) {
+      ASSERT_TRUE(est.valid_output) << i;
+      EXPECT_LT((est.t_w_b.translation() - start.translation()).norm(), .01) << i;
+      EXPECT_LT((start.so3().inverse() * est.t_w_b.so3()).log().norm(), .01);
+      if (i == 51) {
+        for (; b.sample <= 520; ++b.sample)
+          vio.PushImu(
+              {b.start + b.sample * 5000000LL, Vec3d::Zero(), {0, -kGravityMagnitude - .8, 0}});
+        const auto prediction = vio.PredictLatestOdometry();
+        ASSERT_TRUE(prediction);
+        EXPECT_LT(prediction->velocity_w.norm(), .01);
+      }
+    }
+  }
+  EXPECT_TRUE(confirmed);
+}
+
+TEST(HfNetFrontendTest, CabinWheelHoldRequiresFreshStoppedWheelsAndNeverFakesVision) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP();
+  for (int condition = 0; condition < 4; ++condition) {
+    CabinStream b;
+    b.cfg.loop_closure.onnx_model_path = path;
+    b.cfg.elevator.mode = ElevatorMode::kRelative;
+    b.cfg.elevator.require_wheel = true;
+    StereoInertialVio vio(b.cfg);
+    SE3d last;
+    bool held = false, aborted = false, entered = false;
+    for (int i = 0; i < 94; ++i) {
+      const auto t = b.start + i * 50000000LL;
+      if (condition != 3 && !(condition == 1 && i >= 75))
+        vio.PushWheel({t, condition == 2 && i >= 75 ? .2 : 0., 0.});
+      const auto est = b.Push(vio, i, i >= 68 && i < 89);
+      const auto status = vio.LatestCabin();
+      if (i == 67)
+        last = est.t_w_b;
+      if (status.event == CabinEvent::kEnter)
+        entered = true;
+      if (status.event == CabinEvent::kAbort)
+        aborted = true;
+      if (condition == 0 && i == 86) {
+        ASSERT_TRUE(status.held_pose.has_value());
+        EXPECT_FALSE(est.valid_output);
+        EXPECT_TRUE(status.held_pose->matrix().isApprox(last.matrix()));
+        EXPECT_GT(status.held_s, .8);
+        held = true;
+      }
+      if ((condition == 1 || condition == 2) && i >= 76) {
+        EXPECT_FALSE(status.held_pose);
+      }
+    }
+    EXPECT_EQ(condition == 0, held);
+    EXPECT_EQ(condition != 3, entered);
+    EXPECT_EQ(condition == 1 || condition == 2, aborted);
+  }
+}
+
+TEST(HfNetFrontendTest, CabinSwitchPreservesRelocalizationAcrossAnAbortedRide) {
+  const char* path = std::getenv("R680_TEST_HFNET_LOCAL");
+  if (!path || !*path)
+    GTEST_SKIP();
+  CabinStream b;
+  b.cfg.loop_closure.onnx_model_path = path;
+  b.cfg.elevator.mode = ElevatorMode::kRelative;
+  StereoInertialVio vio(b.cfg);
+  bool entered = false, aborted = false;
+  for (int i = 0; i < 105; ++i) {
+    auto est = b.Push(vio, i, i >= 68 && i < 98);
+    const auto status = vio.LatestCabin();
+    if (status.event == CabinEvent::kEnter)
+      entered = true;
+    if (status.event == CabinEvent::kAbort)
+      aborted = true;
+    if (i >= 68 && i < 98) {
+      EXPECT_FALSE(est.valid_output);
+      EXPECT_FALSE(status.held_pose);
+    }
+    if (i >= 99) {
+      EXPECT_TRUE(est.valid_output) << i;
+    }
+  }
+  EXPECT_TRUE(entered);
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(vio.SegmentId(), 0u);
 }
 
 }  // namespace r680_vio

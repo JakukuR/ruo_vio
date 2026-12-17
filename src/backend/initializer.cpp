@@ -33,6 +33,25 @@ SO3d AlignUpVectorZeroYaw(const Vec3d& up_body) {
   return SO3d::rotZ(-yaw) * SO3d(r_mat);
 }
 
+InitResult QuietImuState(const Vec3d& gyro_mean, const Vec3d& accel_mean) {
+  InitResult result;
+  result.r_w_b_init = AlignUpVectorZeroYaw(accel_mean);
+  result.bias_init.gyro = gyro_mean;
+  // Observe the static accelerometer bias component along gravity immediately.
+  // Consumer MEMS IMUs commonly exhibit 0.5-1.5 m/s^2 zero-g offset; starting at
+  // zero injects a massive uncompensated acceleration error from frame 1.
+  const Vec3d expected_up_body =
+      result.r_w_b_init.inverse() * Vec3d(0.0, 0.0, kGravityMagnitude);
+  const Vec3d ba_init = accel_mean - expected_up_body;
+  result.bias_init.accel =
+      (ba_init.norm() <= 2.5) ? ba_init : (ba_init.normalized() * 2.5);
+  result.velocity_w_init.setZero();
+  result.gravity_w = Vec3d(0.0, 0.0, -kGravityMagnitude);
+  result.initialized = true;
+  result.initialized_in_motion = false;
+  return result;
+}
+
 Eigen::Matrix<double, 3, 2> TangentBasis(const Vec3d& g0) {
   const Vec3d a = g0.normalized();
   const Vec3d tmp = (std::abs(a.z()) < 0.9) ? Vec3d::UnitZ() : Vec3d::UnitX();
@@ -125,20 +144,144 @@ InitResult VioInitializer::TryInitialize() const {
     return result;
   }
 
-  result.r_w_b_init = AlignUpVectorZeroYaw(accel_mean);
-  result.bias_init.gyro = gyro_mean;
-  // Observe the static accelerometer bias component along gravity immediately.
-  // Consumer MEMS IMUs commonly exhibit 0.5-1.5 m/s^2 zero-g offset; starting at
-  // zero injects a massive uncompensated acceleration error from frame 1.
-  const Vec3d expected_up_body =
-      result.r_w_b_init.inverse() * Vec3d(0.0, 0.0, kGravityMagnitude);
-  const Vec3d ba_init = accel_mean - expected_up_body;
-  result.bias_init.accel =
-      (ba_init.norm() <= 2.5) ? ba_init : (ba_init.normalized() * 2.5);
-  result.velocity_w_init.setZero();
-  result.gravity_w = Vec3d(0.0, 0.0, -kGravityMagnitude);
-  result.initialized = true;
-  result.initialized_in_motion = false;
+  return QuietImuState(gyro_mean, accel_mean);
+}
+
+InitResult VioInitializer::TryConstantVelocityInitialize(const StereoRigConfig& rig,
+                                                         const ImuNoiseConfig& imu_cfg) const {
+  if (!config_.use_imu || !HasMotionBaseline() || config_.enable_wheel_prior ||
+      config_.estimate_td || rig.left.line_readout_time_s || rig.right.line_readout_time_s)
+    return {};
+  const auto& anchor = motion_buffer_.front();
+  const auto end = motion_buffer_.back().timestamp_ns;
+  const double span = NsToSec(end - anchor.timestamp_ns);
+  if (span > 1. || imu_buffer_.empty())
+    return {};
+
+  // Use only samples from the visual baseline. A quiet accelerometer alone
+  // cannot distinguish a stop from a constant velocity.
+  Vec3d gyro = Vec3d::Zero(), accel = Vec3d::Zero();
+  double gyro_sq = 0., accel_sq = 0.;
+  int count = 0;
+  auto last = anchor.timestamp_ns;
+  const double gap = std::clamp(4. / std::max(1., imu_cfg.nominal_rate_hz), .01, .1);
+  for (const auto& m : imu_buffer_) {
+    if (m.timestamp_ns < anchor.timestamp_ns || m.timestamp_ns > end || m.interpolated)
+      continue;
+    if (m.timestamp_ns < last || NsToSec(m.timestamp_ns - last) > gap)
+      return {};
+    last = m.timestamp_ns;
+    gyro += m.gyro_radps;
+    accel += m.accel_mps2;
+    gyro_sq += m.gyro_radps.squaredNorm();
+    accel_sq += m.accel_mps2.squaredNorm();
+    ++count;
+  }
+  if (count < config_.init_min_imu_samples || !count || NsToSec(end - last) > gap)
+    return {};
+  gyro /= count;
+  accel /= count;
+  if (gyro.norm() > std::min(.005, config_.init_max_gyro_mean_radps) ||
+      gyro_sq / count > .01 * .01 || accel_sq / count - accel.squaredNorm() > .01 ||
+      std::abs(accel.norm() - kGravityMagnitude) > 1.5)
+    return {};
+
+  const auto left = CameraModel::Create(rig.left);
+  const auto right = CameraModel::Create(rig.right);
+  const SE3d rl = rig.t_b_c1.inverse() * rig.t_b_c0;
+  std::unordered_map<FeatureId, Vec3d> points;
+  for (const auto& f : anchor.features) {
+    Vec3d point, ray;
+    if (f.has_right && TriangulateRayPair(*left, *right, rl, f.uv_left, f.uv_right, 20., &point) &&
+        left->Unproject(f.uv_left, &ray) && ray.z() > .1 && point.z() > .2)
+      points.emplace(f.id, ray * (point.z() / ray.z()));
+  }
+
+  // Fixed rotation: for each measured bearing (u,v), P - dt*velocity
+  // must lie on that ray. Use the original left bearing and stereo depth,
+  // fitting all exposures against one anchor instead of chaining PnPs.
+  struct Observation {
+    Eigen::Matrix<double, 2, 3> a;
+    Vec2d b;
+  };
+  std::vector<Observation> observations;
+  observations.reserve(points.size() * (motion_buffer_.size() - 1));
+  std::vector<size_t> starts;
+  const double focal = .5 * (rig.left.fx + rig.left.fy);
+  for (size_t k = 1; k < motion_buffer_.size(); ++k) {
+    const auto& frame = motion_buffer_[k];
+    const double dt = NsToSec(frame.timestamp_ns - anchor.timestamp_ns);
+    if (frame.timestamp_ns <= motion_buffer_[k - 1].timestamp_ns ||
+        NsToSec(frame.timestamp_ns - motion_buffer_[k - 1].timestamp_ns) > .1)
+      return {};
+    starts.push_back(observations.size());
+    for (const auto& f : frame.features) {
+      const auto it = points.find(f.id);
+      Vec3d ray;
+      if (it == points.end() || !f.has_right || !left->Unproject(f.uv_left, &ray) || ray.z() <= .1)
+        continue;
+      const auto& p = it->second;
+      Observation o;
+      o.a << 1., 0., -ray.x() / ray.z(), 0., 1., -ray.y() / ray.z();
+      o.a *= focal / p.z();
+      o.b = o.a * p;
+      o.a *= dt;
+      observations.push_back(o);
+    }
+    if (observations.size() - starts.back() < 15)
+      return {};
+  }
+
+  Vec3d velocity = Vec3d::Zero();
+  constexpr double resolution = .25;
+  for (int iteration = 0; iteration < 4; ++iteration) {
+    Mat3d h = Mat3d::Zero();
+    Vec3d b = Vec3d::Zero();
+    for (const auto& o : observations) {
+      const double w = resolution / std::max(resolution, (o.a * velocity - o.b).norm());
+      h += w * o.a.transpose() * o.a;
+      b += w * o.a.transpose() * o.b;
+    }
+    const Eigen::LDLT<Mat3d> factor(h);
+    if (!factor.isPositive() || factor.vectorD().minCoeff() < 1e-6)
+      return {};
+    velocity = factor.solve(b);
+    if (!velocity.allFinite())
+      return {};
+    // Clustered rays barely constrain expansion. Use the transverse fit
+    // when the axial component is unresolved at the pixel noise scale.
+    if (iteration == 3) {
+      const double axial_var = resolution * resolution * factor.solve(Vec3d::UnitZ()).z();
+      if (velocity.z() * velocity.z() < 9. * axial_var) {
+        velocity.head<2>() = b.head<2>() / h(0, 0);
+        velocity.z() = 0.;
+      }
+    }
+  }
+  if (velocity.norm() > 1.)
+    return {};
+
+  for (size_t k = 0; k < starts.size(); ++k) {
+    const size_t stop = k + 1 < starts.size() ? starts[k + 1] : observations.size();
+    const bool endpoint = stop == observations.size();
+    size_t votes = 0;
+    for (size_t i = starts[k]; i < stop; ++i) {
+      const auto& o = observations[i];
+      const double travel = o.b.norm();
+      const double residual = (o.a * velocity - o.b).norm();
+      if (residual > std::max(resolution, .15 * travel))
+        continue;
+      if (endpoint && (travel < std::max(resolution, 2. * gyro.norm() * focal * span) ||
+                       residual > .5 * travel))
+        continue;
+      ++votes;
+    }
+    if (3 * votes < 2 * (stop - starts[k]))
+      return {};
+  }
+  auto result = QuietImuState(gyro, accel);
+  result.velocity_w_init = result.r_w_b_init * (rig.t_b_c0.so3() * velocity);
+  result.initialized_in_motion = true;
   return result;
 }
 
@@ -269,6 +412,32 @@ InitResult VioInitializer::TryMotionInitialize(const StereoRigConfig& rig,
   if (total_trans < 0.05 && total_rot < 0.08) {
     return result;  // Let stationary path handle purely static startup.
   }
+
+  // Planar, clustered stereo points can trade rotation for translation
+  // in PnP. Summing unsigned steps then turns jitter into apparent travel.
+  // Check the actual left-image measurements against one fixed exposure,
+  // so subpixel motion can accumulate and a return trip is still visible.
+  std::unordered_map<FeatureId, Vec2d> anchor;
+  for (const auto& f : motion_buffer_[start_idx].features) {
+    if (f.has_right)
+      anchor.emplace(f.id, f.uv_left);
+  }
+  constexpr double kStillPx = .25;  // Allow 1/8 px uncertainty at each endpoint.
+  bool unresolved = true;
+  for (size_t k = start_idx + 1; k < n_buf && unresolved; ++k) {
+    int shared = 0, still = 0;
+    for (const auto& f : motion_buffer_[k].features) {
+      const auto it = anchor.find(f.id);
+      if (it == anchor.end())
+        continue;
+      ++shared;
+      if ((f.uv_left - it->second).squaredNorm() <= kStillPx * kStillPx)
+        ++still;
+    }
+    unresolved = shared >= 12 && 3 * still >= 2 * shared;
+  }
+  if (unresolved)
+    return result;  // Defer to the normal IMU checks, never assert zero velocity here.
 
   auto build_preints = [&](const ImuBias& bias) {
     std::vector<ImuPreintegrator> preints;

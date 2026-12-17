@@ -1,0 +1,6 @@
+case,event_sequence,enter_s,height_m,true_m,revisions,pre_cm,raw_lost,live_lost,raw_peak_cm,live_peak_cm,revised_peak_cm,raw_peak_deg,live_peak_deg,revised_peak_deg,unchanged
+inject_0.0,none,,,0.0,0,0.0,0,0,0.0,0.0,0.0,0.0,0.0,0.0,1
+inject_0.4,enter stop,0.5932,2.009663,2.0,9,0.0,0,0,0.359,0.0,0.0,0.044,0.0,0.0,0
+inject_-0.4,enter stop,0.5932,-1.990376,-2.0,9,0.0,0,0,2.18,0.197,0.0,0.17,0.052,0.0,0
+inject_0.8,enter stop,0.4464,4.00895,4.0,6,0.0,0,0,60.662,0.308,0.0,12.746,0.053,0.0,0
+inject_-0.8,enter stop,0.4464,-3.991128,-4.0,6,0.0,0,0,63.95,0.281,0.0,0.288,0.065,0.0,0

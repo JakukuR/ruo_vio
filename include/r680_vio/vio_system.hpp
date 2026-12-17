@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -8,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "r680_vio/backend/cabin_monitor.hpp"
 #include "r680_vio/backend/initializer.hpp"
 #include "r680_vio/backend/safety_guard.hpp"
 #include "r680_vio/backend/sliding_window.hpp"
@@ -29,6 +31,8 @@ struct OdometryPrediction {
   SE3d t_map_odom;
   Vec3d velocity_w = Vec3d::Zero();
   int loop_closures = 0;
+  // Camera timestamp of the guarded estimate used for this propagation.
+  TimestampNs anchor_timestamp_ns = 0;
 
   [[nodiscard]] SE3d MapPose() const { return t_map_odom * t_w_b; }
 };
@@ -45,11 +49,16 @@ class StereoInertialVio {
   [[nodiscard]] ImuConditioningStats ImuStats() const;
   [[nodiscard]] size_t MotionRejections() const;
   // Predict local odometry at a camera-clock timestamp bracketed by received IMU.
-  // The most recent guarded stereo estimate is the anchor for every prediction.
+  // Both prediction methods retry once if a stereo commit races propagation.
+  // A second superseding commit yields nullopt rather than a stale prediction.
   [[nodiscard]] std::optional<OdometryPrediction> PredictOdometry(TimestampNs timestamp_ns) const;
   // Predict local + map odometry at the latest received IMU timestamp (never blocks on PushStereo).
   [[nodiscard]] std::optional<OdometryPrediction> PredictLatestOdometry() const;
   void PushWheel(const WheelSample& sample);
+  [[nodiscard]] CabinEstimate LatestCabin() const;
+  // At entry, replaces previously published candidate poses by timestamp.
+  // Consumed once. A later confirmed ride supersedes an unread revision batch.
+  [[nodiscard]] std::vector<VioEstimate> TakeCabinRevisions();
 
   // Processes a synchronized monochrome stereo frame and returns the guarded estimate.
   [[nodiscard]] VioEstimate PushStereo(const StereoFrame& frame, StageTrace* trace = nullptr);
@@ -112,6 +121,17 @@ class StereoInertialVio {
   std::unique_ptr<VioInitializer> initializer_;
   std::unique_ptr<SlidingWindowSmoother> smoother_;
   std::unique_ptr<SafetyGuard> safety_guard_;
+  std::unique_ptr<CabinMonitor> cabin_;
+  struct CabinTrial {
+    std::unique_ptr<SlidingWindowSmoother> window;
+    SafetyGuard guard;
+    std::vector<VioEstimate> history;
+  };
+  std::optional<CabinTrial> trial_;
+  std::optional<VioEstimate> cabin_commit_;
+  std::vector<VioEstimate> cabin_revisions_;
+  void AdvanceCabin(const StereoFrame& frame, const OpticalFlowResult& flow,
+                    std::vector<ImuSample>& samples);
   std::unique_ptr<CpuOrbFeatureExtractor> loop_extractor_;
   std::unique_ptr<AsyncLoopClosureManager> loop_manager_;
 
@@ -121,8 +141,14 @@ class StereoInertialVio {
   std::optional<OdometryPrediction> PredictAt(std::optional<TimestampNs> target) const;
   // Reuse only complete IMU steps for the same visual anchor, never interpolated requests.
   mutable std::optional<OdometryPrediction> propagation_cache_;
-  mutable TimestampNs propagation_anchor_ns_ = 0;
+  std::optional<Vec3d> anchor_cabin_reference_;  // Protected by imu_mutex_.
+  uint64_t anchor_revision_ = 0;  // Also changes across Reset with reused timestamps.
+  void PublishEstimate(const VioEstimate& estimate, double absorbed_td_s = 0.);
   std::optional<TimestampNs> initializer_last_imu_ns_;
+  // Retain motion evidence only while the same quiet translation is observed.
+  cv::Mat startup_reference_;
+  std::optional<Vec3d> cruise_velocity_b_;
+  TimestampNs startup_check_until_ns_ = 0;
   std::deque<WheelSample> wheel_queue_;
   TimestampNs last_stereo_ns_ = 0;
   TimestampNs last_loop_query_ns_ = 0;

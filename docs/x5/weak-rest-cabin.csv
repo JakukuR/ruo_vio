@@ -1,0 +1,7 @@
+case,event_sequence,enter_s,height_m,true_m,revisions,pre_cm,raw_lost,live_lost,raw_peak_cm,live_peak_cm,revised_peak_cm,raw_peak_deg,live_peak_deg,revised_peak_deg,unchanged
+long,enter stop,0.45,46.968616,47.2,6,0.0,0,0,48.339,0.748,0.0,10.416,0.019,0.0,0
+panel,enter stop,0.45,46.968616,47.2,6,0.0,0,0,30.368,0.644,0.0,14.214,0.02,0.0,0
+up,enter stop,0.45,3.184339,3.2,6,0.0,22,0,5.144,0.377,0.0,17.646,0.022,0.0,0
+down,enter stop,0.45,-3.194584,-3.2,6,0.0,0,0,17.489,0.384,0.0,0.998,0.028,0.0,0
+brief,enter hold resume stop,0.4,3.988475,4.0,6,0.0,12,5,15.267,0.273,0.0,17.211,0.017,0.0,0
+obscured,enter hold abort,0.4,,4.0,6,0.0,30,30,22.935,18.994,18.994,0.724,1.681,1.681,0

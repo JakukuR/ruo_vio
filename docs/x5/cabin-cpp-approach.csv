@@ -1,0 +1,7 @@
+case,event_sequence,enter_s,height_m,true_m,revisions,pre_cm,raw_lost,live_lost,raw_peak_cm,live_peak_cm,revised_peak_cm,raw_peak_deg,live_peak_deg,revised_peak_deg,unchanged
+forward_0.0_wait_2.0,none,,,0.0,0,120.492,0,0,0.0,0.0,0.0,0.022,0.022,0.022,1
+forward_0.8_wait_2.0,enter stop,0.45,3.188694,3.2,6,120.492,1,0,9.487,1.65,0.0,13.248,0.071,0.023,0
+forward_-0.8_wait_2.0,enter stop,0.45,-3.21129,-3.2,6,120.492,0,0,11.19,1.691,0.0,1.016,0.087,0.031,0
+forward_0.8_wait_1.0,enter stop,0.45,3.191951,3.2,6,120.492,1,0,14.439,1.409,0.0,17.364,0.069,0.038,0
+forward_0.8_wait_0.5,none,,,3.2,0,120.492,1,1,10.386,10.386,10.386,15.766,15.766,15.766,1
+forward_-0.8_wait_0.5,none,,,-3.2,0,120.492,0,0,21.217,21.217,21.217,1.803,1.803,1.803,1

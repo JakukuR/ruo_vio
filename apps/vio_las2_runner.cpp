@@ -190,6 +190,24 @@ int main(int argc, char** argv) try {
       t_map_c0 = t_origin_inv * raw_map_c0;
     }
 
+    if (config.elevator.mode != r680_vio::ElevatorMode::kOff) {
+      const auto ride = vio.LatestCabin();
+      if (ride.event != r680_vio::CabinEvent::kNone) {
+        const auto revisions = vio.TakeCabinRevisions();
+        std::fprintf(stderr, "[cabin] %lld %d %d %.5f %.5f %.6f %zu\n",
+                     static_cast<long long>(ride.timestamp_ns), static_cast<int>(ride.event),
+                     ride.paired, ride.moving_px, ride.fixed_px, ride.height_m.value_or(NAN),
+                     revisions.size());
+        for (const auto& revision : revisions) {
+          const auto pose = t_origin_inv * (revision.t_w_b * config.rig.t_b_c0);
+          const auto& p = pose.translation();
+          const auto& q = pose.so3().unit_quaternion();
+          std::fprintf(stderr, "[revision] %lld %.7f %.7f %.7f %.7f %.7f %.7f %.7f\n",
+                       static_cast<long long>(revision.timestamp_ns), p.x(), p.y(), p.z(), q.x(),
+                       q.y(), q.z(), q.w());
+        }
+      }
+    }
     const auto& po = t_odom_c0.translation();
     const auto qo = t_odom_c0.so3().unit_quaternion();
     const auto& pm = t_map_c0.translation();

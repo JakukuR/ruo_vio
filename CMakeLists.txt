@@ -36,6 +36,8 @@ add_library(r680_vio_core STATIC
   src/frontend/hf_direct.cpp
   src/frontend/local_feature_matcher.cpp
   src/frontend/edge_aligner.cpp
+  src/backend/cabin_monitor.cpp
+  src/backend/cabin_trial.cpp
   src/backend/initializer.cpp
   src/backend/safety_guard.cpp
   src/backend/landmark_geometry.cpp

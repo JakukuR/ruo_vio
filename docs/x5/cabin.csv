@@ -1,0 +1,10 @@
+case,expected_m,raw_z_m,raw_valid,raw_lost,decision,height_m,closure_mps,relative_z_m,relative_valid,relative_lost
+up,3.2,0.0247074,131,39,accepted,3.17952267630705,-0.0009286489610762039,0.0,170,0
+down,-3.2,0.1985951,170,0,accepted,-3.195635451062957,0.003145937485234744,0.0,170,0
+long,6.0,-0.5577558,193,17,accepted,6.035567278605994,-0.015525462148009397,0.0,210,0
+slow,-1.2,0.0,150,0,accepted,-1.1864504435068643,-0.004763595532943216,0.0,150,0
+bias,3.2,-0.0218887,155,15,accepted,3.210086073103648,-0.008341108898733303,0.0,170,0
+static,,0.0,170,0,no_single_ride,,,,,
+outside,,3.1703642,170,0,relative_motion,,,,,
+unfinished,,-0.0267101,155,15,no_single_ride,,,,,
+dark,,,0,,weak_texture,,,,,

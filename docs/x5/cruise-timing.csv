@@ -1,0 +1,9 @@
+sequence,mode,frames,mean_ms,p50_ms,p95_ms,max_ms,over_50_ms,same_visual_output,entered
+walk,before,124,8.774,5.3,14.557,30.56,0,1,0
+walk,off,124,8.57,5.055,14.088,29.86,0,1,0
+walk,shadow,124,8.615,5.17,14.166,30.72,0,1,0
+walk,relative,124,8.612,5.265,13.996,29.87,0,1,0
+ride,before,180,6.431,5.06,13.732,14.48,0,1,0
+ride,off,180,6.422,4.895,13.6,14.75,0,1,0
+ride,shadow,180,6.493,5.01,13.93,14.28,0,1,1
+ride,relative,180,4.346,1.385,10.13,12.68,0,0,1

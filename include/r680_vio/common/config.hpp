@@ -241,6 +241,13 @@ struct LoopClosureSystemConfig {
   std::string orb_vocab_path;               // Optional DBoW ORB vocabulary when HF-Net is unavailable
 };
 
+enum class ElevatorMode : uint8_t { kOff, kShadow, kRelative };
+
+struct ElevatorConfig {
+  ElevatorMode mode = ElevatorMode::kOff;
+  bool require_wheel = false;
+};
+
 struct VioConfig {
   StereoRigConfig rig;
   ImuNoiseConfig imu;
@@ -249,6 +256,7 @@ struct VioConfig {
   BackendConfig backend;
   SafetyGuardConfig guard;
   LoopClosureSystemConfig loop_closure;
+  ElevatorConfig elevator;
 
   [[nodiscard]] static VioConfig LoadFromYaml(const std::string& yaml_path);
 };

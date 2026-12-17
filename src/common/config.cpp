@@ -265,6 +265,16 @@ VioConfig VioConfig::LoadFromYaml(const std::string& yaml_path) {
         be["local_map_query_stride"].as<int>(cfg.backend.local_map_query_stride);
   }
 
+  if (const auto e = root["elevator"]) {
+    const auto mode = e["mode"].as<std::string>("off");
+    if (mode == "shadow")
+      cfg.elevator.mode = ElevatorMode::kShadow;
+    else if (mode == "relative")
+      cfg.elevator.mode = ElevatorMode::kRelative;
+    else if (mode != "off")
+      throw std::runtime_error("elevator.mode must be off, shadow or relative");
+    cfg.elevator.require_wheel = e["require_wheel"].as<bool>(false);
+  }
   if (const auto g = root["guard"]) {
     cfg.guard.max_gyro_bias_radps =
         g["max_gyro_bias_radps"].as<double>(cfg.guard.max_gyro_bias_radps);

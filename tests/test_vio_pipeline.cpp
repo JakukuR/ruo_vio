@@ -758,7 +758,7 @@ TEST(VioPipelineTest, ConfirmedRestKeepsPositionButReleasesOnMotion) {
 
 TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
   StereoRigConfig rig;
-  rig.t_b_c0 = SE3d(SO3d::rotY(M_PI / 2.), Vec3d::Zero());
+  rig.t_b_c0 = SE3d(SO3d::rotY(M_PI / 2.), Vec3d(.16, .03, 0.));
   rig.t_b_c1 = rig.t_b_c0 * SE3d(SO3d(), Vec3d(.1, 0., 0.));
   BackendConfig cfg;
   cfg.enable_lm = cfg.inverse_depth = cfg.fej = cfg.enable_zupt = true;
@@ -770,10 +770,14 @@ TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
     double rate;
     bool vibration;
     bool scrolling;
+    double depth = 3.;
   };
-  for (const auto& [rate, vibration, scrolling] :
+  for (const auto& [rate, vibration, scrolling, depth] :
        {Trial{-.018, false, false}, Trial{.012, false, false}, Trial{0., false, false},
-        Trial{0., true, false}, Trial{0., false, true}}) {
+        Trial{0., true, false}, Trial{0., false, true}, Trial{.018, false, false, 6.},
+        Trial{-.012, false, false, 6.}}) {
+    SCOPED_TRACE(depth);
+    SCOPED_TRACE(rate);
     SlidingWindowSmoother smoother(cfg, rig, {});
     OpticalFlowResult flow;
     flow.median_flow_px = 0.;  // Derotation removes a genuine pure turn.
@@ -783,7 +787,7 @@ TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
       const double yaw = .05 * (vibration ? .012 * (steps % 2) : rate * steps);
       const SE3d pose(scrolling ? SO3d::rotY(.012 * .05 * steps) : SO3d::rotZ(yaw), Vec3d::Zero());
       for (int i = 0; i < 48; ++i) {
-        const Vec3d p = rig.t_b_c0 * Vec3d(.25 * (i % 8 - 3.5), .24 * (i / 8 - 2.5), 3.);
+        const Vec3d p = rig.t_b_c0 * Vec3d(.25 * (i % 8 - 3.5), .24 * (i / 8 - 2.5), depth);
         TrackedFeature f;
         f.id = i + 1;
         f.age = k + 1;
@@ -808,6 +812,10 @@ TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
         flow.timestamp_ns += 5000000;
         sample.timestamp_ns = flow.timestamp_ns;
         sample.accel_mps2.z() = kGravityMagnitude;
+        // A small unmodelled acceleration bias must not induce translation
+        // while rotating about the IMU (the optical centre moves).
+        if (rate != 0. && steps > 0)
+          sample.accel_mps2.x() = .06;
         // Same nonzero gyro reading with static pixels should still learn a bias.
         const double measured = vibration ? (k % 2 ? .012 : -.012) : (rate == 0. ? .012 : rate);
         sample.gyro_radps[scrolling ? 1 : 2] = k <= 10 ? 0. : measured;
@@ -815,9 +823,100 @@ TEST(VioPipelineTest, SlowYawWithCoherentImageMotionDoesNotBecomeGyroBias) {
       estimate = smoother.Update(flow, imu, std::nullopt);
       ASSERT_TRUE(estimate.valid_output);
     }
+    if (rate != 0.) {
+      EXPECT_LT(estimate.velocity_w.norm(), .005);
+      EXPECT_LT(estimate.t_w_b.translation().norm(), .005);
+    }
     EXPECT_EQ(estimate.is_stationary, rate == 0.);
     EXPECT_NEAR(estimate.t_w_b.so3().log().z(), 1.5 * rate, .002);
     EXPECT_NEAR(estimate.bias.gyro[scrolling ? 1 : 2], rate == 0. && !vibration ? .012 : 0., .003);
+  }
+}
+
+TEST(VioPipelineTest, ASlowSlideMustNotBecomeRestEvenDuringYaw) {
+  StereoRigConfig rig;
+  rig.t_b_c0 = SE3d(SO3d::rotY(M_PI / 2.), Vec3d(.16, .03, 0.));
+  rig.t_b_c1 = rig.t_b_c0 * SE3d(SO3d(), Vec3d(.1, 0., 0.));
+  BackendConfig cfg;
+  cfg.enable_lm = cfg.inverse_depth = cfg.fej = cfg.enable_zupt = true;
+  cfg.hold_confirmed_rest = true;
+  const auto cam = CameraModel::Create(rig.left);
+  // The last trial replays the same moving scene with a stationary IMU.
+  struct Trial {
+    double rate;
+    bool moving_scene;
+  };
+  for (auto [rate, moving_scene] :
+       {Trial{0., false}, Trial{.018, false}, Trial{-.018, false}, Trial{0., true}}) {
+    SCOPED_TRACE(moving_scene);
+    SCOPED_TRACE(rate);
+    SlidingWindowSmoother smoother(cfg, rig, {});
+    OpticalFlowResult flow;
+    VioEstimate estimate;
+    // Start from rest, move laterally with a half-cosine position profile.
+    constexpr double w = M_PI / 4.;
+    for (int k = 0; k <= 90; ++k) {
+      const double t = std::max(0., .05 * (k - 10));
+      const SE3d pose(SO3d::rotZ(rate * t), Vec3d(0., .2 * (1. - std::cos(w * t)), 0.));
+      flow.median_flow_px = rig.left.fy * .05 * .2 * w * std::sin(w * t) / 3.;
+      for (int i = 0; i < 48; ++i) {
+        const Vec3d p =
+            rig.t_b_c0 * Vec3d(.25 * (i % 8 - 3.5), .24 * (i / 8 - 2.5), 2.5 + .2 * (i % 6));
+        TrackedFeature f;
+        f.id = i + 1;
+        f.age = k + 1;
+        ASSERT_TRUE(cam->Project((pose * rig.t_b_c0).inverse() * p, &f.uv_left));
+        f.has_right = cam->Project((pose * rig.t_b_c1).inverse() * p, &f.uv_right);
+        if (!k) {
+          flow.features.push_back(f);
+        } else {
+          f.has_left_velocity = true;
+          f.velocity_left = (f.uv_left - flow.features[i].uv_left) / .05;
+          flow.features[i] = f;
+        }
+      }
+      flow.num_stereo_matches = flow.features.size();
+      if (!k) {
+        smoother.Initialize(0, SO3d(), {}, flow);
+        continue;
+      }
+      flow.velocity_reference_ns = flow.timestamp_ns;
+      std::array<ImuSample, 10> imu;
+      for (auto& s : imu) {
+        flow.timestamp_ns += 5000000;
+        s.timestamp_ns = flow.timestamp_ns;
+        const double u = NsToSec(s.timestamp_ns) - .5;
+        s.accel_mps2.z() = kGravityMagnitude;
+        if (u > 0. && !moving_scene) {
+          s.gyro_radps.z() = rate;
+          s.accel_mps2 += SO3d::rotZ(-rate * u) * Vec3d(0., .2 * w * w * std::cos(w * u), 0.);
+        }
+      }
+      // One frame of unresolved parallax must not re-lock a confirmed slide.
+      if (k == 20) {
+        flow.median_flow_px = .10;
+        for (auto& f : flow.features) {
+          f.has_left_velocity = false;
+          f.velocity_left.setZero();
+        }
+      }
+      estimate = smoother.Update(flow, imu, std::nullopt);
+      ASSERT_TRUE(estimate.valid_output);
+      if (moving_scene) {
+        EXPECT_TRUE(estimate.is_stationary);
+        EXPECT_LT(estimate.t_w_b.translation().norm(), .005);
+        continue;
+      }
+      if (k == 20) {
+        EXPECT_FALSE(estimate.is_stationary);
+      }
+      if (k == 50) {
+        EXPECT_FALSE(estimate.is_stationary);
+        EXPECT_NEAR(estimate.velocity_w.y(), .2 * w, .03);
+      }
+    }
+    EXPECT_NEAR(estimate.t_w_b.translation().y(), moving_scene ? 0. : .4, .04);
+    EXPECT_NEAR(estimate.t_w_b.so3().log().z(), 4. * rate, .01);
   }
 }
 

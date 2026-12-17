@@ -1,0 +1,6 @@
+sequence,frames,valid,lost,cabin_events,identical_tum
+MH_05_difficult,2273,2262,0,0,1
+V1_01_easy,2912,2842,0,0,1
+V1_03_difficult,2149,2139,0,0,1
+V2_02_medium,2348,2338,0,0,1
+V2_03_difficult,1921,1859,0,0,1

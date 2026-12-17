@@ -1,0 +1,9 @@
+sequence,frames,rejected_time_or_first,ready_frames,candidates,entries,events
+MH_05_difficult,2273,1,0,0,0,[]
+V1_01_easy,2912,1,0,0,0,[]
+V1_03_difficult,2149,1,0,0,0,[]
+V2_02_medium,2348,1,0,0,0,[]
+V2_03_difficult,1921,1,0,0,0,[]
+new-capture,247,1,225,0,0,[]
+upright,1841,1,0,0,0,[]
+sensor.packets,124,52,0,0,0,[]

@@ -2,7 +2,7 @@
 
 面向 RDK X5 和 x86 的 C++20 双目视觉惯性里程计。输入为同步左右灰度图、带时间戳的 IMU 和相机标定。**HF-Direct** 在左图提取 HF-Net 局部特征，用图像块直接匹配完成跨帧跟踪和双目测深，后端用 5 个关键帧联合估计位姿、速度和 IMU 零偏。
 
-[EuRoC 配置](config/euroc_hf_direct.yaml) · [X5 部署与实拍回放](docs/x5/README.md) · [双目几何与慢转验证](docs/x5/geometry-heading.md) · [与主分支 KLT 对照](docs/vio-heading.md)
+[EuRoC 配置](config/euroc_hf_direct.yaml) · [X5 部署与实拍回放](docs/x5/README.md) · [双目几何与慢转验证](docs/x5/geometry-heading.md) · [低速平移与 IMU 预测](docs/x5/imu-motion.md) · [与主分支 KLT 对照](docs/vio-heading.md)
 
 | 选择版本 | 适用场景 | 验证范围 |
 |---|---|---|
@@ -39,7 +39,8 @@ flowchart TD
 - [跨帧跟踪](src/frontend/hf_direct.cpp)用运动预测缩小搜索范围，在 9×9 图像块上进行零均值归一化互相关、亚像素拟合和反向检查。HF-Net 只处理左图，转动较快或跟踪点不足时提前刷新。此路径不调用 KLT。
 - **双目几何**沿标定极线搜索右图。深度不可靠时保留左目观测。启动后的前 8 帧内收集 3 次一致估计，对小偏差额外检查方向与观测散布。补偿在本次跟踪期间冻结，不写回外参文件。
 - [滑窗后端](src/backend/sliding_window.cpp)优化重投影误差和 IMU 预积分残差，采用逆深度、LM、首次估计雅可比（FEJ）和 QR 边缘化。图像块匹配用于生成观测，后端不做全窗口光度优化。
-- **慢转保护**在共享后端比较绕重力轴的持续角速度与原始像素运动。两者吻合时否决静止判定，避免将真实转动吸收到陀螺零偏中。该检查无法提供绝对航向参考。
+- **低速运动**用双目深度、相机杆臂和陀螺转角区分平移与原地慢转。双目和惯性都支持平移时否决静止。已确认平移静止且近点支持原地慢转时，可保留软零速约束，让航向继续变化。该检查无法提供绝对航向参考。
+- **IMU 预测**在积分期间遇到视觉状态更新时，最多重算一次。C++ 返回值的 `anchor_timestamp_ns` 可用于计算预测时长。流式 F 和 I 列保持不变。[测试与适用范围](docs/x5/imu-motion.md)
 
 | 参数 | [EuRoC 模板](config/euroc_hf_direct.yaml) | X5 回放 |
 |---|---:|---:|
@@ -79,6 +80,34 @@ flowchart TD
 
 合成慢转区间单帧均值由 4.21 增至 7.23 ms，新版 P95 为 14.10 ms。以上为本地回放，完整室内路线的定位误差和新版 X5 实时性仍待验证。[实验设计与限制](docs/x5/geometry-heading.md) · [分段误差](docs/x5/geometry-euroc.csv) · [压力测试](docs/x5/geometry-stress.csv)
 
+### 低速运动与 IMU 预测（相对 `4af147c`，x86）
+
+合成双目在 4 秒内横移 40 cm，基线把整段判成静止，新版终点位移误差为 5.42 mm。恢复滑窗求解后，该段单帧 P95 从 10.21 增至 13.13 ms。五条正常 EuRoC 和本机 124 帧实拍的导出位姿保持不变。并发预测复测中，两种接口在视觉更新后与新锚点重算的速度差均从 4.91 mm/s 降为零。新版尚未在板端计时。
+
+[实验方法与限制](docs/x5/imu-motion.md) · [22 组运动对照](docs/x5/imu-motion.csv) · [15 组 EuRoC 回放](docs/x5/imu-regression.csv)
+
+### 远景转动和电梯实验（相对本地 P0，x86）
+
+P1 利用连续两个曝光间隔验证远处的原地慢转。4.5 m 合成纯转的两组虚假位移从 20.99 / 22.29 mm 降至 1.15 / 2.26 mm。7 m 的一个方向航向有回退，10 m 细纹理对照仍有误锁。P2 提供独立的停到停升降量估计和轿厢相对数据包导出，只适用于相机固定在轿厢内的离线实验，不自动修改在线高度。
+
+[测试方法与局限](docs/x5/weak-motion.md) · [远景对照](docs/x5/weak-motion.csv) · [轿厢升降对照](docs/x5/cabin.csv) · [无门视野下的乘梯检测与补偿回放](docs/x5/cabin-shadow.md)
+
+**C++ 在线乘梯实验**默认关闭。`elevator.mode: shadow` 只记录事件，`relative` 在确认后补偿轿厢运动。检测复用 HF-Direct 双目跟踪和 IMU，机器人无需转身看门。模拟直行 1.2 m 后停车 2 s，上下行均在启动后 0.45 s 确认。该模式要求机器人相对轿厢静止，停稳后单独报告升降量，尚未接入世界高度或 RTAB-Map。真实乘梯及 X5 时延仍待验证。
+
+[接入方法、回放结果与限制](docs/x5/cabin-cpp.md) · [直行进梯对照](docs/x5/cabin-cpp-approach.csv) · [弱纹理与遮挡](docs/x5/cabin-cpp.csv) · [普通场景回归](docs/x5/cabin-cpp-euroc.csv)
+
+### 弱纹理停车和起步（本机 x86）
+
+初始化新增固定参考帧的运动检查，稀疏视觉确认首次平移后最多补回 250 ms 的 IMU 积分。20 组合成静止回放的平均位移峰值从 112.73 mm 降至输出精度下的零，首个位姿最晚在 0.55 s 输出。3% 纹理下 10 组 40 cm 横移的首次距离误差均值从 42.89 降至 3.53 mm，仍有 3 组往返终点误差增加。5 条 EuRoC 轨迹保持不变。实拍仅保留中央 8% 或 3% 画面时，新旧两版都无法初始化。
+
+[定位过程与限制](docs/x5/weak-rest.md) · [停车与横移](docs/x5/weak-rest-drive.csv) · [实拍遮罩对照](docs/x5/weak-rest-recording.csv) · [本机计时](docs/x5/weak-rest-timing.csv)
+
+### 匀速开机与动态前景（本机 x86）
+
+HF-Direct 在 IMU 平稳时用多帧双目观测估计初速度，并单独检查画面中有没有分布较广的静止背景。相对上一版，37 组合成匀速横移的三维位移误差均值从 125.10 降至 3.50 mm，20 组静止输出保持一致。冷启动时移动板覆盖 25%、50%、75% 的对照均保持静止，全屏移动板仍造成 24.4 cm 虚假位移。尚未验证真实动态人群和板端时延。
+
+[检测条件、反例与复现](docs/x5/cruise.md) · [匀速与前景回放](docs/x5/cruise.csv) · [停车与实拍对照](docs/x5/cruise-regression.csv) · [普通场景回归](docs/x5/cruise-euroc.csv)
+
 ## 4. 编译与运行
 
 ### 4.1 获取分支和依赖
@@ -116,7 +145,7 @@ R680_TEST_HFNET_MODEL="$MODEL" R680_TEST_HFNET_LOCAL="$PWD/build/hfnet-local.onn
   ctest --test-dir build --output-on-failure -j 2
 ```
 
-不需要数据集即可检查慢转和静止行为。脚本生成带纹理的平面、双目图像和含噪 IMU，输出真实转角、停转时估计值及再次静置后的估计值。
+脚本生成带纹理的平面、双目图像和含噪 IMU，无需数据集即可检查慢转和静止行为。添加 `--motion` 可测试残余加速度偏置、缓慢横移和边转边移，输出停下时与再次静置后的三维位移误差。
 
 ```bash
 python3 scripts/replay_slow_yaw.py --runner build/vio_las2_runner \

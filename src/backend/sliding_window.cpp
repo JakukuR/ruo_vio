@@ -17,6 +17,27 @@
 namespace r680_vio {
 namespace {
 
+constexpr double kMotionResolutionPx = .125;
+
+// Use measured samples from the preceding exposure interval only.
+std::optional<Vec3d> PreviousGyro(const std::deque<ImuSample>& history,
+                                  std::optional<TimestampNs> start, TimestampNs end,
+                                  const Vec3d& bias) {
+  if (!start || end <= *start || end - *start > 100'000'000)
+    return std::nullopt;
+  Vec3d sum = Vec3d::Zero();
+  int count = 0;
+  for (const auto& sample : history) {
+    if (sample.timestamp_ns > *start && sample.timestamp_ns <= end) {
+      sum += sample.gyro_radps - bias;
+      ++count;
+    }
+  }
+  if (count < 6)
+    return std::nullopt;
+  return sum / count;
+}
+
 // A slow turn can have zero *derotated* flow. Compare uncorrected image
 // motion to the yaw field before accepting a zero angular rate measurement.
 // Evidence can veto rest, never establish it (e.g. during a visual outage).
@@ -40,7 +61,7 @@ bool ImageSupportsYaw(const OpticalFlowResult& flow, const CameraModel& camera,
     const Vec2d predicted = f.uv_left - previous;
     // Ignore motion below subpixel resolution. Require agreement in both
     // direction and magnitude to reduce false vetoes from moving objects.
-    if (predicted.squaredNorm() < .125 * .125)
+    if (predicted.squaredNorm() < kMotionResolutionPx * kMotionResolutionPx)
       continue;
     ++usable;
     if ((f.velocity_left * dt - predicted).squaredNorm() < .5 * predicted.squaredNorm())
@@ -185,7 +206,8 @@ void SlidingWindowSmoother::Reset() {
 
 void SlidingWindowSmoother::Initialize(TimestampNs timestamp_ns, const SO3d& r_w_b,
                                        const ImuBias& bias, const OpticalFlowResult& first_flow,
-                                       const Vec3d& velocity_w_init, bool from_motion) {
+                                       const Vec3d& velocity_w_init, bool from_motion,
+                                       bool quiet_translation) {
   Reset();
   init_bias_ = bias;
 
@@ -197,6 +219,8 @@ void SlidingWindowSmoother::Initialize(TimestampNs timestamp_ns, const SO3d& r_w
   kf.velocity_w = velocity_w_init;
   kf.bias = bias;
   kf.is_stationary = !from_motion;
+  if (quiet_translation)
+    kf.stereo_motion = StereoMotion::kTranslation;
   for (const auto& f : first_flow.features) {
     kf.observations[f.id] = BackendObservation(f);
   }
@@ -221,6 +245,12 @@ void SlidingWindowSmoother::Initialize(TimestampNs timestamp_ns, const SO3d& r_w
     first.frozen = KeyframeState::Point{first.t_w_b, first.velocity_w, first.bias};
   }
   ApplyGravityPrior(from_motion);
+  if (quiet_translation) {
+    // Attitude and angular-rate bias came from a quiet interval, not PnP.
+    // The fit observes a metric velocity, not a zero-velocity constraint.
+    prior_sqrt_info_.block<3, 3>(6, 6) = Mat3d::Identity() * 50.;
+    prior_sqrt_info_.block<3, 3>(9, 9) = Mat3d::Identity() * 500.;
+  }
   prior_residual_ = Eigen::VectorXd::Zero(kStateDim);
   prior_lin_poses_ = {window_.front().t_w_b};
   prior_lin_vels_ = {window_.front().velocity_w};
@@ -1449,8 +1479,112 @@ bool SlidingWindowSmoother::ShouldBeKeyframe(const OpticalFlowResult& flow) cons
   return mean_parallax >= backend_cfg_.min_parallax_px;
 }
 
+// A stationary IMU origin does not imply a stationary camera centre.
+// Compare a pivot about the IMU to motion along the inertially supported
+// direction. Never infer rest from distant, missing or uncorrelated tracks.
+SlidingWindowSmoother::StereoMotion SlidingWindowSmoother::CheckStereoMotion(
+    const OpticalFlowResult& flow, const Vec3d& omega_body, const Vec3d& velocity_body) const {
+  if (!flow.velocity_reference_ns || backend_cfg_.estimate_td ||
+      rig_cfg_.left.line_readout_time_s != 0. || rig_cfg_.right.line_readout_time_s != 0.)
+    return StereoMotion::kUnknown;
+  const double dt = NsToSec(flow.timestamp_ns - *flow.velocity_reference_ns);
+  if (!(dt > 0. && dt <= .1))
+    return StereoMotion::kUnknown;
+  // Hysteresis applies only to an already corroborated translation. Continue
+  // testing direction on every track even if the next displacement is smaller.
+  const double resolution =
+      kMotionResolutionPx * (window_.back().stereo_motion == StereoMotion::kTranslation ? .5 : 1.);
+  // Only count a vote for rest when transverse motion of 3 sigma is resolvable.
+  const double speed = 3. * backend_cfg_.zupt_vel_sigma_mps;
+  const double max_range =
+      std::min(rig_cfg_.left.fx, rig_cfg_.left.fy) * dt * speed / kMotionResolutionPx;
+  const SE3d previous_camera_from_body =
+      rig_cfg_.t_b_c0.inverse() * SE3d(SO3d::exp(omega_body * dt), Vec3d::Zero());
+  const Vec3d shift = rig_cfg_.t_b_c0.so3().inverse() * (velocity_body * dt);
+  // At longer ranges require actual parallax resolution over two intervals.
+  // Only consecutive turns starting from rest may extend the baseline.
+  const auto& ref = window_.back();
+  const bool continuing =
+      ref.stereo_motion == StereoMotion::kPivotPending || ref.stereo_motion == StereoMotion::kPivot;
+  double older_dt = 0.;
+  std::optional<SE3d> older_camera_from_body;
+  if (continuing && ref.exposure_ns == ref.timestamp_ns) {
+    if (auto gyro =
+            PreviousGyro(recent_imu_, ref.velocity_reference_ns, ref.exposure_ns, ref.bias.gyro)) {
+      older_dt = NsToSec(ref.exposure_ns - *ref.velocity_reference_ns);
+      older_camera_from_body =
+          rig_cfg_.t_b_c0.inverse() *
+          SE3d(SO3d::exp(*gyro * older_dt) * SO3d::exp(omega_body * dt), Vec3d::Zero());
+    }
+  }
+  int usable = 0, near = 0, pivot = 0, translating = 0;
+  int quiet = 0, resolvable = 0, extended = 0, consistent = 0;
+  for (const auto& f : flow.features) {
+    if (f.age < 2 || !f.has_right || !f.LeftVelocityKnown() || !f.velocity_left.allFinite())
+      continue;
+    Vec3d point;
+    Vec2d previous;
+    double range;
+    if (!TriangulateStereo(SE3d(), f, &point, &range))
+      continue;
+    // Keep the measured left bearing. Stereo supplies depth only, so vertical
+    // disparity noise cannot enter the subpixel temporal residual.
+    Vec3d ray;
+    if (!cam_left_->Unproject(f.uv_left, &ray))
+      continue;
+    const Vec3d body = rig_cfg_.t_b_c0 * (ray * range);
+    const Vec3d rotated = previous_camera_from_body * body;
+    if (!cam_left_->Project(rotated, &previous))
+      continue;
+    ++usable;
+    near += range <= max_range;
+    const Vec2d residual = f.uv_left - f.velocity_left * dt - previous;
+    const bool small = residual.squaredNorm() <= resolution * resolution;
+    if (older_camera_from_body && range > max_range && range <= max_range * (1. + older_dt / dt)) {
+      const auto it = ref.observations.find(f.id);
+      if (it != ref.observations.end() && it->second.LeftVelocityKnown() &&
+          it->second.velocity_left.allFinite()) {
+        ++extended;
+        const auto& prev = it->second;
+        const Vec2d measured = prev.uv_left - prev.velocity_left * older_dt;
+        Vec2d older;
+        if (small && cam_left_->Project(*older_camera_from_body * body, &older) &&
+            (older - measured).squaredNorm() <= kMotionResolutionPx * kMotionResolutionPx)
+          ++consistent;
+      }
+    }
+    if (small) {
+      ++quiet;
+      resolvable += range <= 2. * max_range;
+      if (range <= max_range)
+        ++pivot;
+      continue;
+    }
+    Vec2d moving;
+    if (!cam_left_->Project(rotated + shift, &moving))
+      continue;
+    const Vec2d predicted = moving - previous;
+    // Require agreement within 45 degrees.
+    if (residual.dot(predicted) > std::sqrt(.5 * residual.squaredNorm() * predicted.squaredNorm()))
+      ++translating;
+  }
+  if (usable >= 15 && translating * 3 >= 2 * usable)
+    return StereoMotion::kTranslation;
+  if (near >= 15 && pivot * 3 >= 2 * near)
+    return StereoMotion::kPivot;
+  if (near < 15 && usable >= 15 && quiet * 3 >= 2 * usable) {
+    if (near + extended >= 15 && (pivot + consistent) * 3 >= 2 * (near + extended))
+      return StereoMotion::kPivot;
+    if (ref.is_stationary && resolvable >= 15)
+      return StereoMotion::kPivotPending;
+  }
+  return StereoMotion::kUnknown;
+}
+
 bool SlidingWindowSmoother::DetectStationary(const OpticalFlowResult& flow,
-                                             std::span<const ImuSample> imu_since_prev) {
+                                             std::span<const ImuSample> imu_since_prev,
+                                             StereoMotion* stereo_motion) {
+  *stereo_motion = StereoMotion::kUnknown;
   if (!backend_cfg_.enable_zupt || !backend_cfg_.use_imu || recent_imu_.size() < 6 ||
       window_.empty()) {
     imu_quiet_streak_ = 0;
@@ -1516,9 +1650,56 @@ bool SlidingWindowSmoother::DetectStationary(const OpticalFlowResult& flow,
       const Vec3d up_body = ref_kf.t_w_b.so3().inverse() * Vec3d::UnitZ();
       const double yaw_rate = step_g.dot(up_body);
       const double mean_yaw_rate = gyro_mean.dot(up_body);
-      if (std::abs(mean_yaw_rate - yaw_rate) < std::abs(mean_yaw_rate) &&
-          ImageSupportsYaw(flow, *cam_left_,
-                           rig_cfg_.t_b_c0.so3().inverse() * (yaw_rate * up_body))) {
+      bool sustained = std::abs(mean_yaw_rate - yaw_rate) < std::abs(mean_yaw_rate);
+      // At a held startup the rolling mean contains mostly pre-turn samples.
+      // Two successive agreeing intervals reject an alternating vibration
+      // without waiting for the entire quiet portion to leave the mean.
+      if (!sustained && ref_kf.is_stationary && window_.size() == 1) {
+        if (auto gyro = PreviousGyro(recent_imu_, ref_kf.velocity_reference_ns, ref_kf.timestamp_ns,
+                                     ref_bias.gyro))
+          sustained = std::abs(gyro->dot(up_body) - yaw_rate) < .5 * std::abs(yaw_rate);
+      }
+      const bool yaw =
+          sustained && ImageSupportsYaw(flow, *cam_left_,
+                                        rig_cfg_.t_b_c0.so3().inverse() * (yaw_rate * up_body));
+      // Pure-IMU quietness also occurs during coasting. Use the current
+      // velocity, or the measured impulse since launch while still locked.
+      const SO3d body_from_world = ref_kf.t_w_b.so3().inverse();
+      const double duration =
+          NsToSec(recent_imu_.back().timestamp_ns - recent_imu_.front().timestamp_ns);
+      Vec3d velocity = body_from_world * ref_kf.velocity_w;
+      if (ref_kf.is_stationary || ref_kf.stereo_motion == StereoMotion::kPivot)
+        velocity = (accel_mean - ref_bias.accel + body_from_world * gravity_w_) * duration;
+      if (yaw || (velocity.norm() > backend_cfg_.zupt_vel_sigma_mps &&
+                  (ref_kf.stereo_motion == StereoMotion::kTranslation ||
+                   flow.median_flow_px >= kMotionResolutionPx))) {
+        const auto motion = CheckStereoMotion(flow, step_g, velocity);
+        if (motion == StereoMotion::kTranslation &&
+            velocity.norm() > backend_cfg_.zupt_vel_sigma_mps) {
+          *stereo_motion = motion;
+          imu_quiet_streak_ = 0;
+          return false;
+        }
+        if (yaw) {
+          // No pose lock or zero angular rate update during a turn. Only
+          // continue an established translational stop with positive evidence.
+          if ((motion == StereoMotion::kPivot || motion == StereoMotion::kPivotPending) &&
+              !backend_cfg_.enable_wheel_prior &&
+              (ref_kf.is_stationary || ref_kf.stereo_motion == StereoMotion::kPivot ||
+               ref_kf.stereo_motion == StereoMotion::kPivotPending) &&
+              ref_kf.velocity_w.norm() < 3. * backend_cfg_.zupt_vel_sigma_mps &&
+              accel_var < backend_cfg_.zupt_accel_var_thresh &&
+              (ref_kf.t_w_b.so3() * (step_a - ref_bias.accel) + gravity_w_).norm() < .45)
+            *stereo_motion = motion;
+          imu_quiet_streak_ = 0;
+          return false;
+        }
+      }
+      // Do not infer a stop from one unresolved frame after positive
+      // translation evidence. The grace frame carries no vote of its own.
+      if (ref_kf.stereo_motion == StereoMotion::kTranslation &&
+          flow.timestamp_ns > ref_kf.timestamp_ns &&
+          flow.timestamp_ns - ref_kf.timestamp_ns <= 100'000'000) {
         imu_quiet_streak_ = 0;
         return false;
       }
@@ -1907,7 +2088,8 @@ double SlidingWindowSmoother::BuildLinearSystem(Eigen::MatrixXd* h_out, Eigen::V
     const auto& kf = window_[static_cast<size_t>(i)];
     const int oi = i * kStateDim;
 
-    if (backend_cfg_.use_imu && backend_cfg_.enable_zupt && kf.is_stationary) {
+    if (backend_cfg_.use_imu && backend_cfg_.enable_zupt &&
+        (kf.is_stationary || kf.stereo_motion == StereoMotion::kPivot)) {
       const double w_zupt =
           1.0 / (backend_cfg_.zupt_vel_sigma_mps * backend_cfg_.zupt_vel_sigma_mps);
       if (evaluate)
@@ -2914,7 +3096,8 @@ void SlidingWindowSmoother::BuildMarginalizationSquareRootSystem(
     aug.block<3, 1>(row0 + 3, col_e) = r_r * kInvZeroRotSigma;
   };
 
-  if (backend_cfg_.use_imu && backend_cfg_.enable_zupt && kf_m.is_stationary) {
+  if (backend_cfg_.use_imu && backend_cfg_.enable_zupt &&
+      (kf_m.is_stationary || kf_m.stereo_motion == StereoMotion::kPivot)) {
     const double inv_zupt = 1.0 / backend_cfg_.zupt_vel_sigma_mps;
     const int row_z = alloc_rows(3);
     aug.block<3, 3>(row_z, 6).diagonal().setConstant(inv_zupt);
@@ -3482,6 +3665,7 @@ SlidingWindowSmoother::SmootherSnapshot SlidingWindowSmoother::CaptureSnapshot()
     }
     copy.edge_factor_from_prev = kf.edge_factor_from_prev;
     copy.is_stationary = kf.is_stationary;
+    copy.stereo_motion = kf.stereo_motion;
     copy.has_zaru = kf.has_zaru;
     copy.zaru_gyro_mean = kf.zaru_gyro_mean;
     copy.wheel = kf.wheel;
@@ -3947,7 +4131,8 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
                                           const std::optional<EdgePoseFactor>& edge_factor,
                                           bool defer_commit,
                                           std::span<const LocalMapObservation> local_map_obs,
-                                          StageTrace* trace) {
+                                          StageTrace* trace,
+                                          const std::optional<Vec3d>& cruise_velocity_b) {
   const auto t0 = std::chrono::steady_clock::now();
   if (trace) {
     trace->Clear();
@@ -3980,7 +4165,30 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     recent_imu_.pop_front();
   }
 
-  const bool curr_stationary = DetectStationary(flow, MeasuredImu(imu_since_prev));
+  StereoMotion stereo_motion;
+  bool curr_stationary = false;
+  if (cruise_velocity_b) {
+    // With IMU pre-roll, the initial state may already have been held
+    // before a visual baseline was available. Seed velocity at the last
+    // held exposure without moving the published origin or resetting IDs.
+    if (window_.size() == 1 && window_.back().is_stationary && stationary_observations_ &&
+        prior_lin_vels_.size() == 1 && prior_sqrt_info_.rows() >= 9) {
+      RefreshStationaryAnchor();
+      auto& anchor = window_.back();
+      anchor.is_stationary = false;
+      anchor.velocity_w = anchor.t_w_b.so3() * *cruise_velocity_b;
+      if (anchor.frozen)
+        anchor.frozen->velocity = anchor.velocity_w;
+      prior_lin_vels_.front() = anchor.velocity_w;
+      prior_sqrt_info_.block<3, 3>(6, 6) = Mat3d::Identity() * 50.;
+    }
+    // A resolved multi-exposure baseline can veto a one-frame ZUPT. Never
+    // add another factor for pixels already used in the sliding window.
+    stereo_motion = StereoMotion::kTranslation;
+    imu_quiet_streak_ = 0;
+  } else {
+    curr_stationary = DetectStationary(flow, MeasuredImu(imu_since_prev), &stereo_motion);
+  }
   // Preserve the last moving estimate and its preintegration on entry to a
   // stop. Otherwise replacing the temporary frame can join two distinct
   // stationary intervals and jump back to the earlier anchor.
@@ -3995,6 +4203,42 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     window_.pop_back();
   }
 
+  // A held startup advances the IMU cursor while retaining the original
+  // stereo observations. With sparse tracks the first resolved translation
+  // can be several frames late. Reintegrate the onset from the existing
+  // 250 ms buffer, only for that first translation with an unchanged anchor.
+  if (stereo_motion == StereoMotion::kTranslation && window_.size() == 1 &&
+      window_.back().is_stationary && window_.back().has_zaru &&
+      flow.num_stereo_matches < backend_cfg_.min_tracked_for_non_kf &&
+      !backend_cfg_.estimate_td && !backend_cfg_.refresh_stationary_anchor &&
+      !backend_cfg_.enable_wheel_prior && !imu_since_prev.empty() &&
+      !recent_imu_.empty() && imu_since_last_kf_.empty()) {
+    auto& anchor = window_.back();
+    const TimestampNs first = recent_imu_.front().timestamp_ns;
+    const double limit = std::clamp(4. / std::max(1., imu_cfg_.nominal_rate_hz), .01, .1);
+    TimestampNs last = first;
+    bool continuous = first >= anchor.exposure_ns && first < anchor.timestamp_ns &&
+                      first >= imu_cutoff_ns;
+    for (const auto& m : recent_imu_) {
+      const double dt = NsToSec(m.timestamp_ns - last);
+      if (dt < 0. || dt > limit || (m.gyro_radps - anchor.bias.gyro).norm() > .045) {
+        continuous = false;
+        break;
+      }
+      last = m.timestamp_ns;
+    }
+    if (continuous && NsToSec(flow.timestamp_ns - last) <= limit) {
+      for (const auto& m : recent_imu_) {
+        if (m.timestamp_ns >= imu_since_prev.front().timestamp_ns)
+          break;
+        // Adjacent exposure intervals can share a measured endpoint.
+        if (imu_since_last_kf_.empty() || imu_since_last_kf_.back().timestamp_ns < m.timestamp_ns)
+          imu_since_last_kf_.push_back(m);
+      }
+      if (!imu_since_last_kf_.empty())
+        anchor.timestamp_ns = first;
+    }
+  }
   AppendImuInterval(imu_since_last_kf_, imu_since_prev);
 
   const KeyframeState& prev_kf = window_.back();
@@ -4036,9 +4280,15 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   if (curr_stationary && prev_kf_stationary && window_.size() == 1) {
     auto& anchor_kf = window_.back();
     anchor_kf.timestamp_ns = flow.timestamp_ns;
-    if (backend_cfg_.estimate_td || backend_cfg_.refresh_stationary_anchor) {
+    // Retain the last stereo exposure until the type of departure is known.
+    // Using startup pixels with a more recent IMU stamp makes a distant
+    // turning scene look like a sudden translation during the free first step.
+    if (backend_cfg_.estimate_td || backend_cfg_.refresh_stationary_anchor ||
+        flow.velocity_reference_ns) {
       stationary_observations_ = flow.features;
       anchor_kf.velocity_reference_ns = flow.velocity_reference_ns;
+    } else {
+      stationary_observations_.reset();
     }
     anchor_kf.velocity_w.setZero();
     if (strict_zaru_eligible) {
@@ -4074,7 +4324,11 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
     return est;
   }
 
-  RefreshStationaryAnchor();
+  if (backend_cfg_.estimate_td || backend_cfg_.refresh_stationary_anchor ||
+      stereo_motion == StereoMotion::kPivotPending)
+    RefreshStationaryAnchor();
+  else
+    stationary_observations_.reset();
   KeyframeState curr;
   curr.id = next_frame_id_++;
   curr.exposure_ns = curr.timestamp_ns = flow.timestamp_ns;
@@ -4082,6 +4336,7 @@ VioEstimate SlidingWindowSmoother::Update(const OpticalFlowResult& flow,
   curr.bias = prev_kf.bias;
   curr.wheel = wheel_sample;
   curr.is_stationary = curr_stationary;
+  curr.stereo_motion = stereo_motion;
   if (curr_stationary && strict_zaru_eligible) {
     curr.has_zaru = true;
     curr.zaru_gyro_mean = recent_gyro_mean;

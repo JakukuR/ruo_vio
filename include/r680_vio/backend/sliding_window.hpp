@@ -30,10 +30,11 @@ class SlidingWindowSmoother {
                         const ImuNoiseConfig& imu_cfg);
 
   void Reset();
+  [[nodiscard]] std::unique_ptr<SlidingWindowSmoother> ForkCommitted() const;
 
   void Initialize(TimestampNs timestamp_ns, const SO3d& r_w_b, const ImuBias& bias,
                   const OpticalFlowResult& first_flow, const Vec3d& velocity_w_init = Vec3d::Zero(),
-                  bool from_motion = false);
+                  bool from_motion = false, bool quiet_translation = false);
 
   [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
 
@@ -55,7 +56,8 @@ class SlidingWindowSmoother {
                                    const std::optional<EdgePoseFactor>& edge_factor = std::nullopt,
                                    bool defer_commit = false,
                                    std::span<const LocalMapObservation> local_map_obs = {},
-                                   StageTrace* trace = nullptr);
+                                   StageTrace* trace = nullptr,
+                                   const std::optional<Vec3d>& cruise_velocity_b = std::nullopt);
 
   [[nodiscard]] std::vector<ActiveLandmarkSnapshot> ActiveLandmarkSnapshots() const;
   [[nodiscard]] bool HasActiveLandmark(FeatureId id) const;
@@ -104,6 +106,9 @@ class SlidingWindowSmoother {
  private:
   static constexpr int kStateDim = 15;
 
+  // Pending carries evidence across one exposure. It never adds a factor.
+  enum class StereoMotion { kUnknown, kPivot, kTranslation, kPivotPending };
+
   struct KeyframeState {
     struct Point {
       SE3d pose;
@@ -127,6 +132,7 @@ class SlidingWindowSmoother {
     std::unique_ptr<ImuPreintegrator> preint_from_prev;
     EdgePoseFactor edge_factor_from_prev;
     bool is_stationary = false;
+    StereoMotion stereo_motion = StereoMotion::kUnknown;
     bool has_zaru = false;
     Vec3d zaru_gyro_mean = Vec3d::Zero();
     std::optional<WheelSample> wheel;
@@ -171,7 +177,11 @@ class SlidingWindowSmoother {
 
   [[nodiscard]] bool ShouldBeKeyframe(const OpticalFlowResult& flow) const;
   [[nodiscard]] bool DetectStationary(const OpticalFlowResult& flow,
-                                      std::span<const ImuSample> imu_since_prev);
+                                      std::span<const ImuSample> imu_since_prev,
+                                      StereoMotion* stereo_motion);
+  [[nodiscard]] StereoMotion CheckStereoMotion(const OpticalFlowResult& flow,
+                                               const Vec3d& omega_body,
+                                               const Vec3d& velocity_body) const;
   [[nodiscard]] bool TriangulateStereo(const SE3d& t_w_b_left, const SE3d& t_w_b_right,
                                        const TrackedFeature& feat, Vec3d* p_w,
                                        double* depth_out = nullptr) const;

@@ -36,6 +36,17 @@ class VioInitializer {
   // Attempts fast stationary initialization. If use_imu == false, succeeds immediately.
   [[nodiscard]] InitResult TryInitialize() const;
 
+  // IMU pre-roll can satisfy static initialization before the images
+  // have had a chance to disambiguate a uniform translation.
+  [[nodiscard]] bool HasMotionBaseline() const {
+    return motion_buffer_.size() >= 6 &&
+           motion_buffer_.back().timestamp_ns - motion_buffer_.front().timestamp_ns >= 250'000'000;
+  }
+
+  // Quiet IMU with persistent, stereo-supported image motion.
+  [[nodiscard]] InitResult TryConstantVelocityInitialize(const StereoRigConfig& rig,
+                                                        const ImuNoiseConfig& imu_cfg) const;
+
   // Attempts motion-in-progress stereo-inertial alignment over buffered frames (F4).
   [[nodiscard]] InitResult TryMotionInitialize(const StereoRigConfig& rig,
                                                const ImuNoiseConfig& imu_cfg) const;

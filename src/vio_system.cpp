@@ -3,6 +3,7 @@
 
 #include <fmt/format.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <iterator>
 #include <opencv2/calib3d.hpp>
@@ -55,6 +56,50 @@ std::unique_ptr<IFeatureFrontend> MakeFrontend(const VioConfig& config) {
       config.frontend, config.rig, std::move(backend), config.guard.min_visual_features);
 }
 
+// A textured moving object can supply nearly all stereo matches. Check
+// independent image regions before trusting a quiet-IMU translation. Only
+// textured patches with a well-conditioned, near-zero direct shift vote.
+// This can veto a velocity seed but cannot establish rest on its own.
+bool HasStaticBackground(const cv::Mat& ref, const cv::Mat& image) {
+  if (ref.empty() || ref.size() != image.size() || ref.type() != CV_8UC1 ||
+      image.type() != CV_8UC1)
+    return false;
+  unsigned sectors = 0;
+  int votes = 0;
+  for (int row = 0; row < 8; ++row) {
+    for (int col = 0; col < 12; ++col) {
+      const int x = (2 * col + 1) * image.cols / 24;
+      const int y = (2 * row + 1) * image.rows / 16;
+      if (x < 7 || x + 7 >= image.cols || y < 7 || y + 7 >= image.rows)
+        continue;
+      // Center the gradients and brightness difference to allow a DC offset.
+      Vec3d sum = Vec3d::Zero();
+      Mat3d cov = Mat3d::Zero();
+      for (int j = y - 6; j < y + 6; ++j) {
+        const auto* a = ref.ptr<uchar>(j);
+        const auto* b = image.ptr<uchar>(j);
+        for (int i = x - 6; i < x + 6; ++i) {
+          const Vec3d v(.5 * (a[i + 1] - a[i - 1]),
+                        .5 * (ref.ptr<uchar>(j + 1)[i] - ref.ptr<uchar>(j - 1)[i]), b[i] - a[i]);
+          sum += v;
+          cov.noalias() += v * v.transpose();
+        }
+      }
+      cov = cov / 144. - (sum * sum.transpose()) / (144. * 144.);
+      const Eigen::Matrix2d h = cov.topLeftCorner<2, 2>();
+      // At least 6 gray levels/pixel RMS in both directions and under
+      // 5 gray levels RMS change. Reject aperture edges and flat masks.
+      if (h.trace() <= 72. || (h - 36. * Eigen::Matrix2d::Identity()).determinant() <= 0. ||
+          cov(2, 2) > 25. || (h.inverse() * cov.topRightCorner<2, 1>()).norm() > .1)
+        continue;
+      sectors |= 1u << (3 * (row * 3 / 8) + col / 4);
+      if (++votes >= 8 && std::popcount(sectors) >= 3)
+        return true;
+    }
+  }
+  return false;
+}
+
 void CopyFlowTelemetry(const OpticalFlowResult& flow, VioEstimate* est) {
   est->temporal_candidates = flow.num_temporal_candidates;
   est->temporal_inliers = flow.num_temporal_inliers;
@@ -97,6 +142,15 @@ StereoInertialVio::StereoInertialVio(const VioConfig& config)
       safety_guard_(std::make_unique<SafetyGuard>(config.guard)),
       runtime_cam_imu_time_offset_s_(config.rig.cam_imu_time_offset_s) {
   smoother_->SetEdgeChi2Gate(config.edge_aligner.chi2_gate);
+  if (config.elevator.mode != ElevatorMode::kOff) {
+    if (!config.backend.use_imu || config.frontend.mode != FrontendMode::kHfDirect)
+      throw std::invalid_argument("elevator detection requires HF-Direct and IMU");
+    if (config.elevator.mode == ElevatorMode::kRelative &&
+        (config.loop_closure.enabled || config.backend.enable_local_map_reproj ||
+         config.backend.estimate_td))
+      throw std::invalid_argument("relative cabin trial requires loop, local map and online td off");
+    cabin_ = std::make_unique<CabinMonitor>(config_.rig, *cam_left_, *cam_right_);
+  }
   if (config_.loop_closure.enabled) {
     // F2: If HF-Net failed to load and no ORB DBoW vocabulary is configured, disable loop closure
     // explicitly with a WARN log instead of querying unindexed fallback descriptors.
@@ -133,14 +187,24 @@ void StereoInertialVio::Reset() {
   if (loop_manager_)
     loop_manager_->Reset();
   std::lock_guard<std::mutex> imu_lock(imu_mutex_);
+  if (cabin_)
+    cabin_->Reset();
+  trial_.reset();
+  cabin_commit_.reset();
+  cabin_revisions_.clear();
+  anchor_cabin_reference_.reset();
   initializer_last_imu_ns_.reset();
+  cruise_velocity_b_.reset();
+  startup_check_until_ns_ = 0;
   frontend_->Reset();
   initializer_->Reset();
+  startup_reference_.release();
   smoother_->Reset();
   safety_guard_->Reset();
   imu_queue_.clear();
   imu_conditioner_.Reset();
   propagation_cache_.reset();
+  ++anchor_revision_;
   wheel_queue_.clear();
   last_stereo_ns_ = 0;
   last_direct_features_ = {};
@@ -208,6 +272,24 @@ void StereoInertialVio::PushImu(const ImuSample& sample) {
   }
 }
 
+void StereoInertialVio::PublishEstimate(const VioEstimate& estimate, double absorbed_td_s) {
+  // Re-stamp queued IMU and publish its matching anchor in one transaction.
+  std::lock_guard<std::mutex> lock(imu_mutex_);
+  if (std::abs(absorbed_td_s) > 1e-9) {
+    const auto old_ns = std::llround(runtime_cam_imu_time_offset_s_ * kSecToNs);
+    runtime_cam_imu_time_offset_s_ += absorbed_td_s;
+    const auto shift_ns = std::llround(runtime_cam_imu_time_offset_s_ * kSecToNs) - old_ns;
+    for (auto& sample : imu_queue_)
+      sample.timestamp_ns -= shift_ns;
+  }
+  anchor_cabin_reference_.reset();
+  if (config_.elevator.mode == ElevatorMode::kRelative && cabin_->Result().active)
+    anchor_cabin_reference_ = cabin_->Reference();
+  latest_estimate_ = estimate;
+  ++anchor_revision_;
+  propagation_cache_.reset();
+}
+
 std::optional<OdometryPrediction> StereoInertialVio::PredictOdometry(TimestampNs target) const {
   return PredictAt(target);
 }
@@ -218,64 +300,78 @@ std::optional<OdometryPrediction> StereoInertialVio::PredictLatestOdometry() con
 
 std::optional<OdometryPrediction> StereoInertialVio::PredictAt(
     std::optional<TimestampNs> requested) const {
-  OdometryPrediction state;
-  ImuBias bias;
-  TimestampNs anchor_ns, target;
-  std::vector<ImuSample> samples;
-  {
-    std::lock_guard<std::mutex> lock(imu_mutex_);
-    const auto& anchor = latest_estimate_;
-    if (!config_.backend.use_imu || !anchor.valid_output || imu_queue_.empty())
-      return std::nullopt;
-    target = requested.value_or(imu_queue_.back().timestamp_ns);
-    anchor_ns = anchor.timestamp_ns;
-    if (target < anchor_ns || target - anchor_ns > 1'500'000'000LL)
-      return std::nullopt;
-    state = {anchor_ns, anchor.t_w_b, anchor.t_map_odom, anchor.velocity_w, anchor.loop_closures};
-    bias = anchor.bias;
-    if (!requested && propagation_cache_ && propagation_anchor_ns_ == anchor_ns &&
-        propagation_cache_->timestamp_ns <= target)
-      state = *propagation_cache_;
-    if (target == state.timestamp_ns)
-      return state;
-    const auto first = std::upper_bound(
-        imu_queue_.begin(), imu_queue_.end(), state.timestamp_ns,
-        [](TimestampNs t, const ImuSample& sample) { return t < sample.timestamp_ns; });
-    const auto last = std::lower_bound(
-        first, imu_queue_.end(), target,
-        [](const ImuSample& sample, TimestampNs t) { return sample.timestamp_ns < t; });
-    if (first == imu_queue_.begin() || last == imu_queue_.end())
-      return std::nullopt;
-    samples.assign(std::prev(first), std::next(last));
-  }
-  ImuPreintegrator preint(config_.imu, bias);
-  // Bound gaps in the underlying raw stream, even for an interpolated target.
-  const double max_gap = std::clamp(4.0 / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
-  for (size_t i = 1; i < samples.size(); ++i) {
-    const auto& a = samples[i - 1];
-    const auto& b = samples[i];
-    if (NsToSec(b.timestamp_ns - a.timestamp_ns) > max_gap)
-      return std::nullopt;
-    const auto start = std::max(state.timestamp_ns, a.timestamp_ns);
-    const auto stop = std::min(target, b.timestamp_ns);
-    const double span = static_cast<double>(b.timestamp_ns - a.timestamp_ns);
-    const double f = (start - a.timestamp_ns) / span, g = (stop - a.timestamp_ns) / span;
-    const Vec3d dw = b.gyro_radps - a.gyro_radps, da = b.accel_mps2 - a.accel_mps2;
-    preint.Integrate(a.gyro_radps + f * dw, a.accel_mps2 + f * da, a.gyro_radps + g * dw,
-                     a.accel_mps2 + g * da, NsToSec(stop - start), b.noise);
-  }
-  OdometryPrediction output = state;
-  output.timestamp_ns = target;
-  preint.PredictState(state.t_w_b, state.velocity_w, bias, Vec3d(0, 0, -kGravityMagnitude),
-                      &output.t_w_b, &output.velocity_w);
-  if (!requested) {
-    std::lock_guard<std::mutex> lock(imu_mutex_);
-    if (latest_estimate_.valid_output && latest_estimate_.timestamp_ns == anchor_ns) {
-      propagation_anchor_ns_ = anchor_ns;
-      propagation_cache_ = output;
+  // Integrate without holding either mutex. Bound work under rapid updates.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    uint64_t revision;
+    OdometryPrediction state;
+    ImuBias bias;
+    TimestampNs anchor_ns, target;
+    std::vector<ImuSample> samples;
+    {
+      std::lock_guard<std::mutex> lock(imu_mutex_);
+      const auto& anchor = latest_estimate_;
+      if (!config_.backend.use_imu || !anchor.valid_output || imu_queue_.empty())
+        return std::nullopt;
+      target = requested.value_or(imu_queue_.back().timestamp_ns);
+      revision = anchor_revision_;
+      anchor_ns = anchor.timestamp_ns;
+      if (target < anchor_ns || target - anchor_ns > 1'500'000'000LL)
+        return std::nullopt;
+      state = {anchor_ns,         anchor.t_w_b,         anchor.t_map_odom,
+               anchor.velocity_w, anchor.loop_closures, anchor_ns};
+      bias = anchor.bias;
+      if (!requested && propagation_cache_ && propagation_cache_->timestamp_ns <= target)
+        state = *propagation_cache_;
+      if (target == state.timestamp_ns)
+        return state;
+      const auto first = std::upper_bound(
+          imu_queue_.begin(), imu_queue_.end(), state.timestamp_ns,
+          [](TimestampNs t, const ImuSample& sample) { return t < sample.timestamp_ns; });
+      const auto last = std::lower_bound(
+          first, imu_queue_.end(), target,
+          [](const ImuSample& sample, TimestampNs t) { return sample.timestamp_ns < t; });
+      if (first == imu_queue_.begin() || last == imu_queue_.end())
+        return std::nullopt;
+      samples.assign(std::prev(first), std::next(last));
+      if (anchor_cabin_reference_) {
+        if (target - anchor_ns > 150'000'000LL)
+          return std::nullopt;
+        RemoveCabinAcceleration(samples, *anchor_cabin_reference_);
+      }
     }
+    ImuPreintegrator preint(config_.imu, bias);
+    // Bound gaps in the underlying raw stream, even for an interpolated target.
+    const double max_gap = std::clamp(4.0 / std::max(1., config_.imu.nominal_rate_hz), .01, .1);
+    for (size_t i = 1; i < samples.size(); ++i) {
+      const auto& a = samples[i - 1];
+      const auto& b = samples[i];
+      if (NsToSec(b.timestamp_ns - a.timestamp_ns) > max_gap)
+        return std::nullopt;
+      const auto start = std::max(state.timestamp_ns, a.timestamp_ns);
+      const auto stop = std::min(target, b.timestamp_ns);
+      const double span = static_cast<double>(b.timestamp_ns - a.timestamp_ns);
+      const double f = (start - a.timestamp_ns) / span, g = (stop - a.timestamp_ns) / span;
+      const Vec3d dw = b.gyro_radps - a.gyro_radps, da = b.accel_mps2 - a.accel_mps2;
+      preint.Integrate(a.gyro_radps + f * dw, a.accel_mps2 + f * da, a.gyro_radps + g * dw,
+                       a.accel_mps2 + g * da, NsToSec(stop - start), b.noise);
+    }
+    OdometryPrediction output = state;
+    output.timestamp_ns = target;
+    preint.PredictState(state.t_w_b, state.velocity_w, bias, Vec3d(0, 0, -kGravityMagnitude),
+                        &output.t_w_b, &output.velocity_w);
+    std::lock_guard<std::mutex> lock(imu_mutex_);
+    if (revision != anchor_revision_)
+      continue;
+    if (!requested && (!propagation_cache_ || propagation_cache_->timestamp_ns < target))
+      propagation_cache_ = output;
+    return output;
   }
-  return output;
+  return std::nullopt;
+}
+
+CabinEstimate StereoInertialVio::LatestCabin() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return cabin_ ? cabin_->Result() : CabinEstimate{};
 }
 
 void StereoInertialVio::PushWheel(const WheelSample& sample) {
@@ -600,6 +696,8 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
   }
   const OpticalFlowResult flow = frontend_->ProcessFrame(
       frame, r_c_curr_prev, nullptr, endpoint_gyro_delta_c0 ? &*endpoint_gyro_delta_c0 : nullptr);
+  if (cabin_)
+    AdvanceCabin(frame, flow, imu_interval);
   const double mean_intensity = frame.left_gray.empty() ? 0.0 : cv::mean(frame.left_gray)[0];
   const SE3d t_c1_c0 = config_.rig.t_b_c1.inverse() * config_.rig.t_b_c0;
   // Direct tracking reuses local descriptors between refreshes. Submit only
@@ -664,8 +762,18 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       }
     }
     initializer_->AddStereoObservation(flow, imu_interval);
-    InitResult init = initializer_->TryInitialize();
-    if (!init.initialized) {
+    InitResult init;
+    if (config_.frontend.mode == FrontendMode::kHfDirect && flow.num_stereo_matches >= 15)
+      init = initializer_->TryConstantVelocityInitialize(config_.rig, config_.imu);
+    if (config_.frontend.mode == FrontendMode::kHfDirect && startup_reference_.empty())
+      startup_reference_ = frame.left_gray.clone();
+    const bool conflict = init.initialized && HasStaticBackground(startup_reference_, frame.left_gray);
+    if (conflict)
+      init = {};
+    const bool quiet_translation = init.initialized;
+    if (!init.initialized)
+      init = initializer_->TryInitialize();
+    if (!init.initialized && !conflict) {
       // F4: Motion-in-progress stereo-inertial initialization when starting while moving.
       init = initializer_->TryMotionInitialize(config_.rig, config_.imu);
     }
@@ -694,17 +802,24 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       waiting.tracking_state = TrackingState::kInit;
       waiting.segment_id = segment_id_;
       waiting.valid_output = false;
-      {
-        std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-        latest_estimate_ = waiting;
-      }
+      PublishEstimate(waiting);
       last_stereo_ns_ = frame.timestamp_ns;
       last_mean_intensity_ = mean_intensity;
       return waiting;
     }
 
+    cruise_velocity_b_.reset();
+    startup_check_until_ns_ = config_.frontend.mode == FrontendMode::kHfDirect &&
+                                      config_.backend.use_imu && !init.initialized_in_motion &&
+                                      !initializer_->HasMotionBaseline()
+                                  ? frame.timestamp_ns + 500'000'000
+                                  : 0;
+    if (!startup_check_until_ns_)
+      startup_reference_.release();
+    if (quiet_translation)
+      cruise_velocity_b_ = init.r_w_b_init.inverse() * init.velocity_w_init;
     smoother_->Initialize(frame.timestamp_ns, init.r_w_b_init, init.bias_init, flow,
-                          init.velocity_w_init, init.initialized_in_motion);
+                          init.velocity_w_init, init.initialized_in_motion, quiet_translation);
     last_kf_edge_points_3d_ = std::move(init_edges);
     last_kf_edge_frame_id_ = last_kf_edge_points_3d_.empty() ? 0 : smoother_->LastKeyframeId();
     VioEstimate initial;
@@ -729,10 +844,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       tracking_state_ = TrackingState::kTracking;
       process_keyframe_features(initial);
     }
-    {
-      std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-      latest_estimate_ = initial;
-    }
+    PublishEstimate(initial);
     last_stereo_ns_ = frame.timestamp_ns;
     last_mean_intensity_ = mean_intensity;
     return initial;
@@ -871,10 +983,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
         degraded_frames_ = 0;
         consecutive_valid_in_degraded_ = 0;
         process_keyframe_features(rec);
-        {
-          std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-          latest_estimate_ = rec;
-        }
+        PublishEstimate(rec);
         last_stereo_ns_ = frame.timestamp_ns;
         last_mean_intensity_ = mean_intensity;
         return rec;
@@ -884,6 +993,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       // Relocalization timed out: reset into INIT on a new odometry segment (segment_id + 1).
       smoother_->Reset();
       initializer_->Reset();
+      startup_reference_.release();
       safety_guard_->Reset();
       last_kf_edge_points_3d_.clear();
       last_kf_edge_frame_id_ = 0;
@@ -897,6 +1007,11 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       local_map_order_.clear();
       last_valid_kf_ts_ns_ = 0;
       last_valid_kf_reloc_ready_ = false;
+      if (cabin_) {
+        cabin_->Reset();
+        trial_.reset();
+        cabin_revisions_.clear();
+      }
       ++segment_id_;
       tracking_state_ = TrackingState::kInit;
       degraded_start_ns_ = 0;
@@ -913,10 +1028,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       reinit.tracking_state = TrackingState::kInit;
       reinit.segment_id = segment_id_;
       reinit.valid_output = false;
-      {
-        std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-        latest_estimate_ = reinit;
-      }
+      PublishEstimate(reinit);
       last_stereo_ns_ = frame.timestamp_ns;
       last_mean_intensity_ = mean_intensity;
       return reinit;
@@ -929,10 +1041,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
     reloc_wait.tracking_state = TrackingState::kReloc;
     reloc_wait.segment_id = segment_id_;
     reloc_wait.valid_output = false;
-    {
-      std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-      latest_estimate_ = reloc_wait;
-    }
+    PublishEstimate(reloc_wait);
     last_stereo_ns_ = frame.timestamp_ns;
     last_mean_intensity_ = mean_intensity;
     return reloc_wait;
@@ -1075,9 +1184,55 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
                                            smoother_->LastKeyframeId());
   }
 
+  // A single interval can be below optical-flow resolution throughout
+  // a slow cruise. Continue to check the bounded startup baseline, stopping
+  // on lost support, braking, a turn, or a discontinuity.
+  if (cruise_velocity_b_ || (startup_check_until_ns_ > 0 &&
+                             frame.timestamp_ns <= startup_check_until_ns_)) {
+    if (tracking_state_ != TrackingState::kTracking || !latest_estimate_.valid_output ||
+        flow.num_stereo_matches < 15 || (cabin_ && cabin_->Result().active) ||
+        (!cruise_velocity_b_ && !smoother_->IsStationary())) {
+      cruise_velocity_b_.reset();
+      startup_check_until_ns_ = 0;
+    } else {
+      for (const auto& sample : MeasuredImu(imu_interval)) {
+        if (!initializer_last_imu_ns_ || sample.timestamp_ns > *initializer_last_imu_ns_) {
+          initializer_->AddImuSample(sample);
+          initializer_last_imu_ns_ = sample.timestamp_ns;
+        }
+      }
+      initializer_->AddStereoObservation(flow, imu_interval);
+      const auto fit = initializer_->TryConstantVelocityInitialize(config_.rig, config_.imu);
+      if (!fit.initialized ||
+          (!cruise_velocity_b_ && HasStaticBackground(startup_reference_, frame.left_gray))) {
+        cruise_velocity_b_.reset();
+      } else {
+        const Vec3d measured = fit.r_w_b_init.inverse() * fit.velocity_w_init;
+        if (!cruise_velocity_b_) {
+          cruise_velocity_b_ = measured;
+          startup_check_until_ns_ = 0;
+        } else if (measured.dot(*cruise_velocity_b_) <= 0. ||
+                   (measured - *cruise_velocity_b_).norm() >
+                       std::max(.5 * cruise_velocity_b_->norm(), .02)) {
+          cruise_velocity_b_.reset();
+        }
+      }
+    }
+  }
+
+  if (!startup_reference_.empty() && frame.timestamp_ns >= startup_check_until_ns_)
+    startup_reference_.release();
+
   // F3: Solve candidate with marginalization deferred until SafetyGuard approves.
-  VioEstimate candidate = smoother_->Update(flow, imu_interval, wheel, edge_factor,
-                                            /*defer_commit=*/true, local_map_obs, trace);
+  VioEstimate candidate;
+  if (cabin_commit_) {
+    candidate = std::move(*cabin_commit_);
+    cabin_commit_.reset();
+  } else {
+    candidate = smoother_->Update(flow, imu_interval, wheel, edge_factor,
+                                  /*defer_commit=*/true, local_map_obs, trace,
+                                  cruise_velocity_b_);
+  }
   candidate.frontend_ms = flow.tracking_time_ms + edge_ms;
   candidate.recovered_tracks = flow.num_recovered_tracks;
   candidate.local_map_matches = static_cast<int>(local_map_obs.size());
@@ -1102,16 +1257,6 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
     }
     // F3: Commit & marginalize ONLY after SafetyGuard approves the solved state.
     smoother_->CommitPendingFrame(trace);
-    // F6: Absorb persistent |delta_td| > 1.5 ms into fixed camera-IMU offset and re-stamp IMU.
-    const double absorbed_td = smoother_->ConsumeAbsorbedTd();
-    if (std::abs(absorbed_td) > 1e-9) {
-      std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-      runtime_cam_imu_time_offset_s_ += absorbed_td;
-      const auto shift_ns = static_cast<TimestampNs>(std::llround(absorbed_td * kSecToNs));
-      for (auto& s : imu_queue_) {
-        s.timestamp_ns -= shift_ns;
-      }
-    }
     if (tracking_state_ == TrackingState::kDegraded) {
       ++consecutive_valid_in_degraded_;
       if (consecutive_valid_in_degraded_ >= config_.guard.degraded_recovery_frames) {
@@ -1136,10 +1281,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
       candidate.t_map_odom = loop_manager_->MapFromOdom();
       candidate.loop_closures = static_cast<int>(loop_manager_->LoopCount());
     }
-    {
-      std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-      latest_estimate_ = candidate;
-    }
+    PublishEstimate(candidate, smoother_->ConsumeAbsorbedTd());
     if (candidate.is_keyframe && config_.edge_aligner.mode != EdgeAlignerMode::kOff) {
       last_kf_edge_points_3d_.clear();
       last_kf_edge_frame_id_ = smoother_->LastKeyframeId();
@@ -1184,8 +1326,7 @@ VioEstimate StereoInertialVio::PushStereo(const StereoFrame& input_frame, StageT
     degraded.tracking_state = tracking_state_;
     candidate = degraded;
 
-    std::lock_guard<std::mutex> imu_lock(imu_mutex_);
-    latest_estimate_ = candidate;
+    PublishEstimate(candidate);
   }
 
   last_stereo_ns_ = frame.timestamp_ns;

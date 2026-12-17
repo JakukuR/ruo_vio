@@ -498,6 +498,12 @@ int main(int argc, char** argv) try {
 
     const auto start = std::chrono::steady_clock::now();
     const auto est = vio.PushStereo(frame, trace ? &*trace : nullptr);
+    if (config.elevator.mode != r680_vio::ElevatorMode::kOff) {
+      const auto cabin = vio.LatestCabin();
+      if (cabin.event != r680_vio::CabinEvent::kNone)
+        std::cerr << "[cabin] " << cabin.timestamp_ns << " " << static_cast<int>(cabin.event)
+                  << "\n";
+    }
     if (init_latency_s < 0.0 && vio.IsInitialized()) {
       init_latency_s = r680_vio::NsToSec(c0.ts_ns - first_frame_ts_ns);
     }
